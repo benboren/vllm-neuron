@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm_neuron import envs
+from vllm_neuron.utils.bucket_utils import max_ctx_batch_bucket
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
 if TYPE_CHECKING:
@@ -163,6 +164,7 @@ _KERNEL_ENV_PREFIXES = (
     "VLLM_NEURON_MTP_DRAFT_VOCAB_SIZE",
     "VLLM_NEURON_MTP_MAX_PREFILL_TOKENS",
     "VLLM_NEURON_MTP_PREFILL_SINGLE_MODULE_BUCKETS",
+    "VLLM_NEURON_MTP_PREFILL_INHERIT_OPT_LEVEL",
     "VLLM_NEURON_ATTN_",
     "VLLM_NEURON_QWEN3_5_",
     "VLLM_NEURON_BACKEND_",
@@ -282,8 +284,22 @@ def build_fingerprint_inputs(
         "versions": _versions(),
         "neff_cache_dir": _neff_cache_dir(),
     }
+    if envs.VLLM_NEURON_PREFILL_OPT_LEVEL is not None:
+        inputs["prefill_opt_level"] = envs.VLLM_NEURON_PREFILL_OPT_LEVEL
     if envs.VLLM_NEURON_MTP_PAD_B1_TO_B2:
         inputs["mtp_pad_b1_to_b2"] = True
+    # A restored Dynamo package eagerly constructs executors for its graphs.
+    # Keep the full package out of a pruned boot; NEFF storage is shared.
+    limit = envs.VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX
+    if limit is not None:
+        retained = max_ctx_batch_bucket(
+            limit,
+            neuron_config.num_seqs_buckets,
+            neuron_config.decode_context_length_buckets,
+            vllm_config.model_config.max_model_len,
+        )
+        if retained is not None:
+            inputs["max_ctx_batch_bucket"] = retained
     return inputs
 
 
@@ -316,6 +332,27 @@ def resolve_cache_dir(fingerprint: str, dp_index: int, tp_rank: int) -> Path:
     return root / fingerprint / f"dp_{dp_index}" / f"rank_{tp_rank}"
 
 
+def _configure_native_restore_index(level: int | None) -> None:
+    # Lite records the graph-to-NEFF mapping after scoped compiler flags
+    # have been restored. An O1 prefill has the same graph key as O2.
+    # Isolate the restore index while sharing the original binary shards.
+    from libtorch_neuronx_lite.compile import native_backend
+
+    default = "cache_key_index"
+    native_backend._KEY_INDEX_SUBDIR = (
+        default if level is None else f"{default}/prefill_opt_{level}"
+    )
+
+    if level is not None and envs.VLLM_NEURON_MTP_PREFILL_INHERIT_OPT_LEVEL:
+        native_backend._KEY_INDEX_SUBDIR += "/draft_prefill"
+
+    raw_sm = os.getenv("VLLM_NEURON_MTP_PREFILL_SINGLE_MODULE_BUCKETS", "")
+    # Parse exactly as EagleProposer does, so both agree on the bucket set.
+    sm_buckets = sorted({int(b) for b in raw_sm.split(",") if b.strip()})
+    if sm_buckets:
+        native_backend._KEY_INDEX_SUBDIR += "/sm_" + "_".join(str(b) for b in sm_buckets)
+
+
 def configure_torchinductor_cache_dir(
     vllm_config: "VllmConfig",
     neuron_config: Any,
@@ -343,6 +380,7 @@ def configure_torchinductor_cache_dir(
         ...     vllm_config, neuron_config, dp_index=0, tp_rank=0)
         '/home/user/.cache/vllm/neuron/torch_compile/<fingerprint>/dp_0/rank_0'
     """
+    _configure_native_restore_index(envs.VLLM_NEURON_PREFILL_OPT_LEVEL)
     inputs = build_fingerprint_inputs(vllm_config, neuron_config, encoder_neuron_config)
     fingerprint = compute_fingerprint(inputs)
     cache_dir = resolve_cache_dir(fingerprint, dp_index, tp_rank)
@@ -458,6 +496,22 @@ def caching_precompile_enabled() -> bool:
     return bool(getattr(torch._dynamo.config, "caching_precompile", False))
 
 
+def should_reload_after_trace() -> bool:
+    """Reload when Lite's lane flush could have written a Dynamo package."""
+    if not caching_precompile_enabled():
+        return False
+
+    # In this torch version save_to_dynamo_cache writes one package per
+    # recorded entry. Loading a package records its backend artifacts only.
+    # An empty entry map after the handoff means the original wrappers already
+    # saw everything on disk. Unknown torch implementations take the full path.
+    try:
+        from torch._dynamo.precompile_context import PrecompileContext
+    except ImportError:
+        return True
+    return getattr(PrecompileContext, "_dynamo_cache_entries", None) != {}
+
+
 def should_save_compile_cache() -> bool:
     """Return True when the worker must save the torch compile cache.
 
@@ -547,23 +601,15 @@ def save_compile_cache_artifacts() -> int:
     # serving, so catch it, log it, and continue with a save count of 0.
     try:
         if caching_precompile_enabled():
-            # Two calls, deliberately. The public one does the save, so a rename
-            # in the private path costs the count and not the package. Its return
-            # value is CacheArtifactManager state, which precompile never fills,
-            # so it always reads 0; the private call gives the real count and is
-            # idempotent.
-            saved = 0
+            # The public API flushes PrecompileContext and collects backend
+            # artifacts. Count the recorded entries without serializing again.
             torch.compiler.save_cache_artifacts()
             try:
                 from torch._dynamo.precompile_context import PrecompileContext
 
-                saved = len(PrecompileContext.save_to_dynamo_cache().get("dynamo", ()))
-            except Exception:
-                logger.warning(
-                    "Saved the torch compile cache but could not count the "
-                    "packages; the reported count is 0.",
-                    exc_info=True,
-                )
+                saved = len(PrecompileContext._dynamo_cache_entries)
+            except (ImportError, AttributeError):
+                saved = 0
         else:
             result = torch.compiler.save_cache_artifacts()
             saved = 0

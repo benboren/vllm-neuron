@@ -344,14 +344,20 @@ class DeltaNetSnapshotTable:
             (256, 1)
         """
         self.stats.lookups += 1
+        pos, row = self.peek(block_hashes, max_tokens)
+        if row != SCRATCH_ROW:
+            self._rows.move_to_end(self.key_at(block_hashes, pos))
+            self.stats.hits += 1
+        return pos, row
+
+    def peek(self, block_hashes, max_tokens):
+        """Read the restorable prefix without pinning it or changing LRU order."""
         pos = min(max_tokens, len(block_hashes) * self.hash_block_size)
         pos = pos // self.align * self.align
         while pos > 0:
             key = self.key_at(block_hashes, pos)
             row = self._rows.get(key) if key is not None else None
             if row is not None:
-                self._rows.move_to_end(key)
-                self.stats.hits += 1
                 return pos, row
             pos -= self.align
         return 0, SCRATCH_ROW

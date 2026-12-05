@@ -29,6 +29,7 @@ from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
         ("mtp", 1, 1024, 2048, True),
         ("mtp", 1, 2048, 2048, True),
         ("mtp", 1, 4096, 2048, True),
+        ("mtp", 1, 8192, 2048, True),
         ("eagle3", 1, 1024, 2048, False),
     ],
 )
@@ -50,7 +51,9 @@ def test_warmup_and_propose_compiler_args(
     model.config = SimpleNamespace(hidden_size=4)
     proposer = object.__new__(EagleProposer)
     proposer.model = model
-    proposer._single_module_prefill_buckets = {1024, 2048, 4096}
+    proposer._single_module_prefill_buckets = {1024, 2048, 4096, 8192}
+    if step == 8192:
+        proposer._draft_prefill_opt_level = 1
     proposer.method = method
     proposer.num_speculative_tokens = 5
     proposer.device = torch.device("cpu")
@@ -69,9 +72,10 @@ def test_warmup_and_propose_compiler_args(
     num_tokens = batch * step
     expected = list(outer or base)
     if override:
-        if step == 1:
+        if step in (1, 8192):
             expected[1] = "-O1"
-        expected[2] = tensorizer.replace("threshold=10 ", "threshold=1000000000000 ")
+        threshold = 10**14 if step == 8192 else 10**12
+        expected[2] = tensorizer.replace("threshold=10 ", f"threshold={threshold} ")
     with scoped_compiler_args(outer):
         proposer.warmup(num_tokens, batch, meta)
         proposer.propose(
@@ -80,3 +84,34 @@ def test_warmup_and_propose_compiler_args(
         assert apply_scoped_compiler_args(options)["compiler_args"] is (outer or base)
     assert seen == [expected, expected]
     assert base == ["--auto-cast=none", "-O2", tensorizer]
+
+
+@pytest.mark.parametrize("inherit,level,expected", [
+    (None, "1", None), ("0", "1", None), ("1", None, None), ("1", "1", 1),
+])
+def test_draft_prefill_level_from_environment(monkeypatch, inherit, level, expected):
+    from vllm_neuron.vllm.spec_decode import eagle
+    for name, value in (("VLLM_NEURON_MTP_PREFILL_INHERIT_OPT_LEVEL", inherit),
+                        ("VLLM_NEURON_PREFILL_OPT_LEVEL", level)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setenv("VLLM_NEURON_MTP_PREFILL_SINGLE_MODULE_BUCKETS", "1024,4096,8192")
+    monkeypatch.setattr(eagle, "get_world_group", lambda: None)
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="mtp", draft_model_config=None,
+                                           num_speculative_tokens=7),
+        kv_transfer_config=None,
+    )
+    proposer = EagleProposer(config, torch.device("cpu"))
+    assert proposer._single_module_prefill_buckets == {1024, 4096, 8192}
+    assert proposer._draft_prefill_opt_level == expected
+
+
+def test_single_module_buckets_in_kernel_env_fingerprint(monkeypatch):
+    from vllm_neuron.vllm import inductor_cache
+
+    monkeypatch.setenv("VLLM_NEURON_MTP_PREFILL_SINGLE_MODULE_BUCKETS", "1024,4096")
+    opts = inductor_cache._kernel_env_options()
+    assert opts.get("VLLM_NEURON_MTP_PREFILL_SINGLE_MODULE_BUCKETS") == "1024,4096"

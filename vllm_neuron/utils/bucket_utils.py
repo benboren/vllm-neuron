@@ -481,6 +481,35 @@ def segmented_prefill_supports_q_len(q_len: int) -> bool:
     return q_len % _ATTENTION_KERNEL_PMAX == 0
 
 
+def max_ctx_batch_bucket(
+    limit: int | None,
+    batches: list[int],
+    contexts: list[int] | None,
+    max_model_len: int,
+) -> int | None:
+    """Largest retained fallback bucket, or None if no targets are pruned."""
+    if limit is None or not contexts or max(contexts) >= max_model_len:
+        return None
+    if not batches or limit >= max(batches):
+        return None
+    retained = [batch for batch in batches if batch <= limit]
+    if not retained:
+        raise ValueError(
+            f"VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX={limit} would remove "
+            f"every max-context decode bucket from {batches}"
+        )
+    return max(retained)
+
+
+def decode_context_headroom(
+    num_draft_tokens: int, *, mtp_tokens: int = 0, dflash: bool = False
+) -> int:
+    """Target plus recurrent draft positions covered by one decode step."""
+    return max(
+        1, mtp_tokens, 2 * num_draft_tokens + (2 if dflash and num_draft_tokens else 0)
+    )
+
+
 def validate_decode_context_length_buckets(
     buckets: Any,
     max_model_len: int,

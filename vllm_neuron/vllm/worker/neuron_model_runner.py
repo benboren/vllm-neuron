@@ -109,8 +109,10 @@ from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
+    decode_context_headroom,
     get_max_num_batched_tokens,
     get_decode_padded_batch_size,
+    max_ctx_batch_bucket,
     pick_kv_segment_size,
     segmented_prefill_supports_q_len,
 )
@@ -2004,7 +2006,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         eager_mode = self.vllm_config.model_config.enforce_eager
         from libtorch_neuronx_lite import envs as libtorch_envs
 
-        skip_graph_capture_backend = (
+        skip_graph_capture_backend = envs.is_native_backend() or (
             libtorch_envs.NEURON_LIBTORCH_DISABLE_GRAPH_CAPTURE_BACKEND
         )
         assert not (eager_mode and not cpu_mode), (
@@ -2437,6 +2439,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         policy) or the graph type is ``None``, so the caller leaves the base
         arguments untouched.
         """
+        if graph_type == "prefill":
+            level = envs.VLLM_NEURON_PREFILL_OPT_LEVEL
+            if level is None:
+                return None
+            from vllm_neuron.utils.compiler_args_ctx import with_optimization_level
+
+            return with_optimization_level(self.compile_options["compiler_args"], level)
         if not getattr(self, "_per_graph_compiler_args", False) or graph_type is None:
             return None
         base = list((self.compile_options or {}).get("compiler_args") or [])
@@ -5718,15 +5727,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Eagle uses 1 + k target positions followed by k - 1 recurrent
         # draft positions. DFlash follows the target with a k + 1 query block.
-        speculative_headroom = 2 * max_num_draft_tokens
-        if getattr(self, "is_mtp_spec", False):
-            # A single-token target bucket can also start the draft loop.
-            speculative_headroom = max(
-                speculative_headroom, self.drafter.num_speculative_tokens
-            )
-        if self.is_dflash_spec and max_num_draft_tokens > 0:
-            speculative_headroom += 2
-        needed_seq = max_decode_ctx_len + max(1, speculative_headroom)
+        needed_seq = max_decode_ctx_len + decode_context_headroom(
+            max_num_draft_tokens,
+            mtp_tokens=(
+                self.drafter.num_speculative_tokens
+                if getattr(self, "is_mtp_spec", False)
+                else 0
+            ),
+            dflash=self.is_dflash_spec,
+        )
         return get_bucket_for_count(
             needed_seq,
             self.neuron_config.decode_context_length_buckets + [self.max_model_len],
@@ -6312,7 +6321,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             bucket_size, kv_segment_size, device=device
         )
         try:
-            _ = self.capture_backend_model(**kwargs)
+            with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+                _ = self.capture_backend_model(**kwargs)
         except CaptureComplete:
             logger.debug(
                 "Graph capture for prefill completed: bucket_size=%s, kv_segment_size=%s",
@@ -6417,7 +6427,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             set_active_context(
                 self._tensor_replacer.warmup_context(bucket_size, self.device)
             )
-        model_output = self.model(**warmup_kwargs)
+        with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+            model_output = self.model(**warmup_kwargs)
         self._warmup_nki_sampler(model_output)
         if self.use_async_scheduling:
             self._materialize_warmup_output(model_output)
@@ -6873,6 +6884,43 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 device=device,
             )
 
+    def _warmup_decode_drafter(self, batch_size, ctx_bucket, single_meta, promoted):
+        """Warm both input widths of the selected draft executable."""
+        if self.is_mtp_spec:
+            if promoted:
+                single_meta = self._build_warmup_attention_metadata(
+                    num_tokens=batch_size,
+                    num_reqs=batch_size,
+                    decode_token_threshold=1,
+                    ctx_bucket=ctx_bucket,
+                )
+            self.drafter.warmup(
+                num_tokens=batch_size,
+                num_reqs=batch_size,
+                attn_metadata=single_meta,
+            )
+
+        # === Draft model warmup ===
+        logger.info(
+            "Warming up %s for batch size: %d",
+            self.speculative_config.method.upper(),
+            batch_size,
+        )
+        num_spec_tokens = self.speculative_config.num_speculative_tokens
+        draft_num_tokens = batch_size * (1 + num_spec_tokens)
+
+        draft_attn_metadata = self._build_warmup_attention_metadata(
+            num_tokens=draft_num_tokens,
+            num_reqs=batch_size,
+            ctx_bucket=ctx_bucket,
+        )
+
+        self.drafter.warmup(
+            num_tokens=draft_num_tokens,
+            num_reqs=batch_size,
+            attn_metadata=draft_attn_metadata,
+        )
+
     def warmup_decode(
         self,
         batch_size: int,
@@ -7004,33 +7052,27 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 kwargs["input_ids"].shape[0],
             )
 
-            if self.is_mtp_spec:
-                self.drafter.warmup(
-                    num_tokens=batch_size,
-                    num_reqs=batch_size,
-                    attn_metadata=kwargs["attn_metadata"],
+            promoted = (
+                batch_size == 1 and self.is_mtp_spec
+                and getattr(self.drafter, "pad_b1_to_b2", False)
+            )
+            # A regular B2 target warms its own draft. The capped fallback
+            # has only a B1 target, so explicitly warm its B2 draft here.
+            if not promoted or (
+                ctx_bucket == self.max_model_len
+                and max_ctx_batch_bucket(
+                    envs.VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX,
+                    self.neuron_config.num_seqs_buckets,
+                    self.neuron_config.decode_context_length_buckets,
+                    self.max_model_len,
+                ) == 1
+            ):
+                self._warmup_decode_drafter(
+                    2 if promoted else batch_size,
+                    ctx_bucket,
+                    kwargs["attn_metadata"],
+                    promoted,
                 )
-
-            # === Draft model warmup ===
-            logger.info(
-                "Warming up %s for batch size: %d",
-                self.speculative_config.method.upper(),
-                batch_size,
-            )
-            num_spec_tokens = self.speculative_config.num_speculative_tokens
-            draft_num_tokens = batch_size * (1 + num_spec_tokens)
-
-            draft_attn_metadata = self._build_warmup_attention_metadata(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                ctx_bucket=ctx_bucket,
-            )
-
-            self.drafter.warmup(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                attn_metadata=draft_attn_metadata,
-            )
 
         # === Jump-forward decode NEFF warmup ===
         # Compile the JF NEFF: (1 + jf_max) tokens per request. Includes
@@ -10035,6 +10077,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 if is_plain_decode:
                     with self._plain_decode_forward() as forward_model:
                         model_output = forward_model(**model_kwargs)
+                elif _first_am is not None and not is_decode_step:
+                    with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+                        model_output = self.model(**model_kwargs)
                 else:
                     model_output = self.model(**model_kwargs)
         if getattr(self, "_decode_snapshot_ops", None):

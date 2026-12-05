@@ -36,9 +36,13 @@ if TYPE_CHECKING:
     VLLM_NEURON_BARRIER_TIMEOUT: int = 3600
     VLLM_NEURON_DISABLE_PARALLEL_TRACE: bool = False
     VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL: bool = False
+    VLLM_NEURON_PREFILL_OPT_LEVEL: int | None = None
+    VLLM_NEURON_MTP_PREFILL_INHERIT_OPT_LEVEL: bool = False
     VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192: bool = False
     VLLM_NEURON_MTP_MAX_PREFILL_TOKENS: int | None = None
     VLLM_NEURON_MTP_PAD_B1_TO_B2: bool = False
+    VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX: int | None = None
+    VLLM_NEURON_PARALLEL_TRACE_RANK0_FIRST: bool = False
     # Select a guard filter for torch.compile. See
     # get_precompile_guard_filter_fn(). "" keeps every guard.
     VLLM_NEURON_PRECOMPILE_GUARD_FILTER: str = ""
@@ -189,6 +193,13 @@ def maybe_convert_int(value: str | None) -> int | None:
     if value is None:
         return None
     return int(value)
+
+
+def _prefill_opt_level() -> int | None:
+    level = maybe_convert_int(os.getenv("VLLM_NEURON_PREFILL_OPT_LEVEL"))
+    if level is not None and level not in (1, 2, 3):
+        raise ValueError("VLLM_NEURON_PREFILL_OPT_LEVEL must be 1, 2 or 3")
+    return level
 
 
 def _positive_int(name: str) -> int | None:
@@ -352,6 +363,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL": lambda: bool(
         maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL"))
     ),
+    "VLLM_NEURON_PREFILL_OPT_LEVEL": _prefill_opt_level,
+    "VLLM_NEURON_MTP_PREFILL_INHERIT_OPT_LEVEL": lambda: bool(
+        maybe_convert_bool(os.getenv("VLLM_NEURON_MTP_PREFILL_INHERIT_OPT_LEVEL"))
+    ),
     "VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192": lambda: bool(
         maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192"))
     ),
@@ -360,6 +375,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_MTP_PAD_B1_TO_B2": lambda: bool(
         maybe_convert_bool(os.getenv("VLLM_NEURON_MTP_PAD_B1_TO_B2"))
+    ),
+    "VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX": lambda: _positive_int("VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX"),
+    "VLLM_NEURON_PARALLEL_TRACE_RANK0_FIRST": lambda: (
+        (os.getenv("VLLM_NEURON_PARALLEL_TRACE_RANK0_FIRST") or "0")
+        .strip()
+        .lower()
+        not in ("0", "false", "no", "off")
     ),
     # Minimum KV budget (GiB) guardrail
     "VLLM_NEURON_MIN_KV_BUDGET_GIB": lambda: (

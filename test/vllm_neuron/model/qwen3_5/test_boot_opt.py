@@ -153,11 +153,22 @@ def test_native_sequential_extract_skips_unused_inputs(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("package_enabled", [True, False])
-def test_native_package_warmup(package_enabled, monkeypatch):
+@pytest.mark.parametrize(
+    "package_enabled,entries,reload",
+    [
+        (False, {"new": 1}, False),
+        (True, {}, False),
+        (True, {"new": 1}, True),
+        (True, None, True),
+    ],
+)
+def test_native_package_warmup(package_enabled, entries, reload, monkeypatch):
+    from torch._dynamo.precompile_context import PrecompileContext
+
     from vllm_neuron.vllm import inductor_cache
     from vllm_neuron.vllm.worker import neuron_worker
 
+    monkeypatch.setattr(PrecompileContext, "_dynamo_cache_entries", entries)
     # Exercise native scheduling with host-only spies for every runtime action.
     runner = Mock(
         model=object(),
@@ -195,6 +206,135 @@ def test_native_package_warmup(package_enabled, monkeypatch):
     )
     neuron_worker.NeuronWorker.compile_or_warm_up_model(worker)
     barrier.assert_called_once()
-    assert runner.redecorate_compiled_model.call_count == int(package_enabled)
+    assert runner.redecorate_compiled_model.call_count == int(reload)
     worker._warmup_prefill.assert_called_once()
     worker._warmup_decode.assert_called_once()
+
+
+@pytest.mark.parametrize("method,k", [("mtp", 5), ("mtp", 0), ("eagle3", 5)])
+def test_native_drafter_trace_shapes(method, k):
+    from vllm_neuron.vllm.worker.neuron_worker import NeuronWorker
+
+    runner = Mock(
+        speculative_config=SimpleNamespace(method=method, num_speculative_tokens=k)
+    )
+    runner._build_warmup_attention_metadata.side_effect = lambda **kwargs: kwargs
+    runner._build_prefill_synthetic_inputs.return_value = {"attn_metadata": "prefill"}
+    batches = [1, 2, 4]
+    contexts = [16384, 32768, 65536, 131072]
+    pairs = [(b, c) for b in batches for c in contexts]
+    worker = object.__new__(NeuronWorker)
+    worker.model_runner = runner
+    jobs = worker._build_drafter_trace_jobs([(128, 8192)] * 2, pairs + pairs)
+    prefill, *decode = jobs
+    assert prefill == (
+        runner.drafter.warmup,
+        {"num_tokens": 128, "num_reqs": 1, "attn_metadata": "prefill"},
+    )
+    expected = {(b * (k + 1), b, c, None) for b, c in pairs}
+    if method == "mtp" and k:
+        expected.update((b, b, c, 1) for b, c in pairs)
+    assert len(decode) == len(expected)
+    for fn, kwargs in decode:
+        assert fn == runner.drafter.warmup
+        meta = kwargs["attn_metadata"]
+        shape = (kwargs["num_tokens"], kwargs["num_reqs"])
+        assert shape == (meta["num_tokens"], meta["num_reqs"])
+        expected.remove((*shape, meta["ctx_bucket"], meta.get("decode_token_threshold")))
+    assert not expected
+
+
+def test_precompile_save_writes_packages_once(monkeypatch):
+    from torch._dynamo.precompile_context import PrecompileContext
+    from torch.compiler._cache import CacheArtifactManager
+
+    from vllm_neuron.vllm import inductor_cache
+
+    save = Mock()
+    # The Neuron MegaCache serializer synchronizes the device.
+    monkeypatch.setattr(CacheArtifactManager, "serialize", Mock(return_value=None))
+    monkeypatch.setattr(
+        PrecompileContext, "_dynamo_cache_entries", {"target": 1, "draft": 2}
+    )
+    monkeypatch.setattr(PrecompileContext, "save_to_dynamo_cache", save)
+    with torch._dynamo.config.patch(caching_precompile=True):
+        assert inductor_cache.save_compile_cache_artifacts() == 2
+    save.assert_called_once_with()
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_model_load_decorates_only_active_backends(monkeypatch, native):
+    from vllm_neuron.vllm.spec_decode import eagle
+    from vllm_neuron.vllm.worker import neuron_model_runner as runner_module
+
+    class Model(torch.nn.Module):
+        @classmethod
+        def from_configs(cls, *args, **kwargs):
+            return cls()
+
+    hf = SimpleNamespace(hidden_size=4)
+    config = Mock()
+    config.model_config.enforce_eager = False
+    config.model_config.hf_config = hf
+    config.model_config.model = "test"
+    config.optimization_level.value = 1
+    config.cache_config.cache_dtype = "auto"
+    runner = SimpleNamespace(
+        vllm_config=config,
+        encoder_neuron_config=None,
+        neuron_config=SimpleNamespace(),
+        uses_mrope=False,
+        is_spec_decode=False,
+        nki_in_graph_sampling=False,
+        use_async_scheduling=False,
+        drafter=None,
+    )
+    env = runner_module.envs
+    monkeypatch.setattr(env, "is_native_backend", lambda: native)
+    monkeypatch.setattr(env, "VLLM_NEURON_CPU_COMPILE", True)
+    monkeypatch.setattr(env, "VLLM_NEURON_CPU_MODE", False)
+    monkeypatch.setattr(env, "get_compile_backend_name", lambda: "serving_backend")
+    monkeypatch.setattr(
+        eagle.libtorch_envs, "NEURON_LIBTORCH_DISABLE_GRAPH_CAPTURE_BACKEND", False
+    )
+    monkeypatch.setattr(
+        runner_module.ModelRegistry, "resolve_model_cls", lambda *a, **kw: (Model, None)
+    )
+    monkeypatch.setattr(eagle, "get_models", lambda: {"test": Model})
+    runner._compile_model = runner_module.NeuronModelRunner._compile_model.__get__(
+        runner
+    )
+    compile_spy = Mock(side_effect=lambda model, **kwargs: model)
+    monkeypatch.setattr(torch, "compile", compile_spy)
+    previous_limit = torch._dynamo.config.cache_size_limit
+    with torch._dynamo.config.patch(cache_size_limit=previous_limit):
+        runner_module.NeuronModelRunner.load_model(runner)
+    draft = SimpleNamespace(
+        vllm_config=config,
+        draft_model_config=SimpleNamespace(architecture="test", hf_config=hf),
+        on_device_sampling=False,
+        method="mtp",
+        num_speculative_tokens=5,
+        kv_fill_only=False,
+    )
+    eagle.EagleProposer.compile_and_load_draft_model(draft, 64, 4)
+    expected = ["serving_backend"]
+    if not native:
+        expected.insert(0, "neuron_libtorch_graph_capture")
+    assert [call.kwargs["backend"] for call in compile_spy.call_args_list] == expected * 2
+    assert (runner.capture_backend_model is None) == native
+    assert (draft.capture_backend_model is None) == native
+
+
+def test_decode_compile_targets_deduplicate_fallback():
+    from vllm_neuron.vllm.worker.neuron_worker import NeuronWorker
+
+    runner = SimpleNamespace(
+        max_model_len=65536,
+        neuron_config=SimpleNamespace(
+            num_seqs_buckets=[2, 4, 2],
+            decode_context_length_buckets=[32768, 65536],
+        ),
+    )
+    targets = NeuronWorker._decode_compile_targets(SimpleNamespace(model_runner=runner))
+    assert targets == [(2, 32768), (2, 65536), (4, 32768), (4, 65536)]

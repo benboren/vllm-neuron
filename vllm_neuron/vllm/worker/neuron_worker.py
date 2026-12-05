@@ -11,10 +11,13 @@ import logging
 import math
 import os
 import re
+import select
 import sys
+import tempfile
 import time
 from datetime import timedelta
 from functools import wraps
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -43,7 +46,10 @@ from vllm_neuron import envs
 from vllm_neuron.metrics import STARTUP_TIME
 from vllm_neuron.model.interfaces import SupportsEncoderWarmup
 from vllm_neuron.parallel.neuron_parallel_state import tp_barrier
-from vllm_neuron.utils.bucket_utils import segmented_prefill_supports_q_len
+from vllm_neuron.utils.bucket_utils import (
+    max_ctx_batch_bucket,
+    segmented_prefill_supports_q_len,
+)
 from vllm_neuron.utils.hardware_config import (
     get_efa_interface,
     get_logical_cores_per_hbm_stack,
@@ -67,6 +73,45 @@ _DEFAULT_KV_CAP_FRACTION = 0.30
 # Largest GIL switch interval this accepts, in seconds. CPython's own default is 0.005 s, and the
 # point of the knob is to go shorter, so anything above a second is a typo rather than a setting.
 _MAX_GIL_SWITCH_INTERVAL_S = 1.0
+
+
+def _wait_for_trace_leader(status: Path, leader_pid: int, parent_pid: int) -> None:
+    """Wait outside Gloo and wake on leader death even if it is a zombie."""
+    try:
+        pid_fd = os.pidfd_open(leader_pid)
+    except ProcessLookupError as exc:
+        raise RuntimeError(f"Trace leader {leader_pid} exited") from exc
+    except (AttributeError, OSError) as exc:
+        raise RuntimeError(
+            "Rank-0-first parallel trace needs os.pidfd_open (Linux 5.3+). "
+            "Unset VLLM_NEURON_PARALLEL_TRACE_RANK0_FIRST to compile on every rank."
+        ) from exc
+    try:
+        deaths = select.poll()
+        deaths.register(pid_fd, select.POLLIN)
+        start = time.monotonic()
+        next_log = start + 60
+        while True:
+            try:
+                result = status.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError:
+                if not status.parent.is_dir():
+                    raise RuntimeError("Trace leader lost its status directory")
+            if os.getppid() != parent_pid:
+                raise RuntimeError("Executor parent exited during parallel trace")
+            if deaths.poll(500):
+                raise RuntimeError(f"Trace leader {leader_pid} exited")
+            now = time.monotonic()
+            if now >= next_log:
+                logger.info(
+                    "Waiting %.0fs for trace leader %d", now - start, leader_pid
+                )
+                next_log = now + 60
+    finally:
+        os.close(pid_fd)
+    if result != "OK":
+        raise RuntimeError(f"Trace leader {leader_pid} failed: {result}")
 
 
 def _apply_gil_switch_interval() -> None:
@@ -1640,6 +1685,9 @@ class NeuronWorker(WorkerBase):
             )
             logger.info("Barrier: waiting for all ranks to finish graph extraction")
             tp_barrier()
+            if (status_dir := getattr(self, "_trace_status_dir", None)) is not None:
+                status_dir.cleanup()
+                self._trace_status_dir = None
             if not native_compile_only:
                 # graph.hlo -> XLA compilation. Native fork workers have
                 # already persisted their StableHLO-derived NEFFs.
@@ -1657,9 +1705,9 @@ class NeuronWorker(WorkerBase):
             and not envs.VLLM_NEURON_DISABLE_PARALLEL_TRACE
             and hasattr(self.model_runner, "redecorate_compiled_model")
         ):
-            from vllm_neuron.vllm.inductor_cache import caching_precompile_enabled
+            from vllm_neuron.vllm.inductor_cache import should_reload_after_trace
 
-            if caching_precompile_enabled():
+            if should_reload_after_trace():
                 self.model_runner.redecorate_compiled_model()
                 logger.info("Re-decorated the compiled model after the package flush.")
 
@@ -1863,6 +1911,7 @@ class NeuronWorker(WorkerBase):
             jobs.append(
                 self._build_trace_job(
                     model_input,
+                    graph_type="prefill",
                     native_compile_only=native_compile_only,
                 )
             )
@@ -2102,6 +2151,78 @@ class NeuronWorker(WorkerBase):
                 jobs.append((target_model, kwargs, encoder_compiler_args))
         return jobs
 
+    @contextlib.contextmanager
+    def _rank0_first_trace(self):
+        dist = torch.distributed
+        if (
+            not envs.VLLM_NEURON_PARALLEL_TRACE_RANK0_FIRST
+            or not dist.is_available()
+            or not dist.is_initialized()
+            or dist.get_world_size() == 1
+        ):
+            yield
+            return
+
+        from vllm_neuron.parallel.neuron_parallel_state import get_node_group
+
+        tp = get_tp_group()
+        if tp.world_size == 1:
+            yield
+            return
+
+        # A Unix socket and TMPDIR are node-local. Each TP group's first rank
+        # on each node warms that node's cache, including for multi-node TP.
+        node_ranks = set(get_node_group().ranks)
+        leader = next(i for i, rank in enumerate(tp.ranks) if rank in node_ranks)
+        parent_pid = os.getppid()
+        descriptor = None
+        if tp.rank_in_group == leader:
+            # A fresh private directory per invocation excludes stale OK files
+            # even across PID reuse. Keep it through the post-extraction barrier
+            # so late followers can still read the result.
+            try:
+                self._trace_status_dir = tempfile.TemporaryDirectory(
+                    prefix="neuron_trace_"
+                )
+                descriptor = (self._trace_status_dir.name, os.getpid())
+            except OSError as exc:
+                # Still enter the setup collective so every peer sees the error.
+                descriptor = str(exc)
+
+        # Exchange paths and leader PIDs before anyone enters the fork pool.
+        # No collective is outstanding during the cold compile.
+        descriptors = [None] * tp.world_size
+        dist.all_gather_object(descriptors, descriptor, group=tp.cpu_group)
+        descriptor = descriptors[leader]
+        if isinstance(descriptor, str):
+            raise RuntimeError(f"Cannot create trace status directory: {descriptor}")
+        directory, leader_pid = descriptor
+        status = Path(directory) / "status"
+        if tp.rank_in_group == leader:
+            result = "ERROR\nTrace leader failed"
+            try:
+                yield
+            except BaseException as exc:
+                result = f"ERROR\n{type(exc).__name__}: {exc}"
+                raise
+            else:
+                result = "OK"
+            finally:
+                try:
+                    pending = status.with_suffix(".tmp")
+                    pending.write_text(
+                        result, encoding="utf-8", errors="backslashreplace"
+                    )
+                    pending.replace(status)
+                except OSError:
+                    # A follower must also wake if publishing the result fails.
+                    self._trace_status_dir.cleanup()
+                    raise
+            return
+
+        _wait_for_trace_leader(status, leader_pid, parent_pid)
+        yield
+
     def _run_parallel_trace_jobs(
         self, jobs: list[tuple], *, native_compile_only: bool = False
     ) -> bool:
@@ -2134,11 +2255,12 @@ class NeuronWorker(WorkerBase):
                 "NEURON_COMPILE_SERVICE_SOCKET",
                 f"/tmp/neuron_compile_service_{os.getuid()}_{os.getppid()}.sock",
             )
-            parallel_trace(
-                jobs=jobs,
-                parent_rank=self.rank,
-                native_compile_only=True,
-            )
+            with self._rank0_first_trace():
+                parallel_trace(
+                    jobs=jobs,
+                    parent_rank=self.rank,
+                    native_compile_only=True,
+                )
         else:
             # The fork-children meta-swap the model's params/buffers, but the SPMD
             # rank tensors live on the vLLM group objects (not the model), so they
@@ -2335,7 +2457,7 @@ class NeuronWorker(WorkerBase):
         prefill_buckets: list[tuple[int, int]],
         decode_targets: list[tuple[int, int]],
     ) -> list[tuple]:
-        """Build one ``drafter.warmup`` job per prefill bucket and decode target.
+        """Build the prefill, speculative and MTP single-token drafter jobs.
 
         Each job passes the arguments the parent warmup would, largest first.
         """
@@ -2359,6 +2481,14 @@ class NeuronWorker(WorkerBase):
                 num_tokens=num_tokens, num_reqs=batch_size, ctx_bucket=ctx_bucket
             )
             args.append((num_tokens, batch_size, attn_metadata))
+            if runner.speculative_config.method == "mtp" and tokens_per_req != 1:
+                single_token_metadata = runner._build_warmup_attention_metadata(
+                    num_tokens=batch_size,
+                    num_reqs=batch_size,
+                    decode_token_threshold=1,
+                    ctx_bucket=ctx_bucket,
+                )
+                args.append((batch_size, batch_size, single_token_metadata))
         warmup = runner.drafter.warmup
         return [
             (warmup, {"num_tokens": n, "num_reqs": r, "attn_metadata": m})
@@ -2513,6 +2643,8 @@ class NeuronWorker(WorkerBase):
 
         With ``decode_context_length_buckets`` set: cartesian product of batch
         buckets × (configured seq buckets + max_model_len fallback).
+        VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX caps the batch buckets
+        compiled for the implicit fallback.
 
         Returns:
             List of (batch_bucket, ctx_bucket) tuples. Empty when
@@ -2527,11 +2659,21 @@ class NeuronWorker(WorkerBase):
         )
         max_model_len = self.model_runner.max_model_len
 
-        if decode_ctx_buckets is None:
-            return [(b, max_model_len) for b in num_seqs_buckets]
-
-        ctx_buckets_with_fallback = list(decode_ctx_buckets) + [max_model_len]
-        return [(b, s) for b in num_seqs_buckets for s in ctx_buckets_with_fallback]
+        # A configured bucket may already cover the fallback. Trace and warm
+        # each pair once, keeping the caller's bucket order.
+        contexts = dict.fromkeys([*(decode_ctx_buckets or ()), max_model_len])
+        limit = max_ctx_batch_bucket(
+            envs.VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX,
+            num_seqs_buckets,
+            decode_ctx_buckets,
+            max_model_len,
+        )
+        return [
+            (b, s)
+            for b in dict.fromkeys(num_seqs_buckets)
+            for s in contexts
+            if limit is None or s != max_model_len or b <= limit
+        ]
 
     def _extract_decode_graphs_sequential(self, targets: list[tuple[int, int]]) -> None:
         """In-process decode extraction for every (batch, seq) compile

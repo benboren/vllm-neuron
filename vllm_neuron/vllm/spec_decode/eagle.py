@@ -47,6 +47,7 @@ class EagleProposer:
     pad_b1_to_b2: bool = False
     _chunk_inputs = staticmethod(_mtp_chunk_inputs)
     _max_prefill_tokens: int | None = None
+    _draft_prefill_opt_level: int | None = None
 
     def __init__(
         self,
@@ -75,6 +76,11 @@ class EagleProposer:
         self.on_device_sampling = on_device_sampling
         self.num_speculative_tokens = self.speculative_config.num_speculative_tokens
         buckets = os.getenv("VLLM_NEURON_MTP_PREFILL_SINGLE_MODULE_BUCKETS", "")
+        self._draft_prefill_opt_level = (
+            envs.VLLM_NEURON_PREFILL_OPT_LEVEL
+            if envs.VLLM_NEURON_MTP_PREFILL_INHERIT_OPT_LEVEL
+            else None
+        )
         self._single_module_prefill_buckets = {
             int(bucket) for bucket in buckets.split(",") if bucket.strip()
         }
@@ -536,7 +542,7 @@ class EagleProposer:
 
         cpu_mode = envs.VLLM_NEURON_CPU_MODE
         eager_mode = self.vllm_config.model_config.enforce_eager
-        skip_graph_capture_backend = (
+        skip_graph_capture_backend = envs.is_native_backend() or (
             libtorch_envs.NEURON_LIBTORCH_DISABLE_GRAPH_CAPTURE_BACKEND
         )
         compile_kwargs: dict = {"fullgraph": fullgraph_enabled}
@@ -759,13 +765,15 @@ class EagleProposer:
             and num_tokens in self._single_module_prefill_buckets
         ):
             # Trn2 K=6 large fused prefills fail BirLinker after partitioning.
-            # Keep the caller's optlevel for these graphs.
+            # Draft warmup and serving run outside the target prefill scope.
             options = apply_scoped_compiler_args(self.compile_kwargs.get("options"))
             args = options.get("compiler_args", [])
             # Q8192 has 1.74T MACs. A 1T cutoff requests modular flow
             # and the resulting partitioned graph fails in BirLinker.
             if num_tokens >= 8192:
                 single_module_threshold = 10**14
+            if self._draft_prefill_opt_level is not None:
+                args = with_optimization_level(args, self._draft_prefill_opt_level)
         if args is not None:
             compiler_scope = scoped_compiler_args(
                 [
