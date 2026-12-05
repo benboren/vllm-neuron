@@ -1026,6 +1026,17 @@ class Qwen3_5DeltaNet(nn.Module):
                 f"VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE={self._dn_conv_write!r} "
                 f"is not valid. Set it to one of {_DELTANET_CONV_STATE_WRITES}."
             )
+        self._dn_conv_decode_inplace = (
+            os.environ.get("VLLM_NEURON_BACKEND_DELTANET_CONV_DECODE_INPLACE", "0")
+            == "1"
+        )
+        self._dn_fused_conv_decode = (
+            os.environ.get("VLLM_NEURON_BACKEND_DELTANET_FUSED_CONV_DECODE", "0")
+            == "1"
+        )
+        self._dn_decode_fast_bf16 = (
+            os.environ.get("VLLM_NEURON_BACKEND_DELTANET_FAST_BF16", "0") == "1"
+        )
 
         # Log the kernel toggles once, here: forward() is traced, and a log call
         # there is a Dynamo graph break. forward() re-reads the first three from
@@ -1574,6 +1585,44 @@ class Qwen3_5DeltaNet(nn.Module):
                 return grid
         return 0
 
+    def _conv_decode_inplace_grid(self, qkv: torch.Tensor) -> int:
+        """Return the grid for B-sharded in-place NKI conv1d decode, or 0 if ineligible."""
+        if not getattr(self, "_dn_conv_decode_inplace", False):
+            return 0
+        if not can_run_kernel(qkv):
+            return 0
+        batch, channels = qkv.shape
+        if channels % 128 != 0 or channels // 128 > 128:
+            return 0
+        for grid in _decode_kernel_grids():
+            if batch % grid == 0:
+                return grid
+        return 0
+
+    def _fused_conv_decode_grid(self, hidden_states: torch.Tensor) -> int:
+        """Return the grid for fused in-place conv+recurrent DeltaNet decode, or 0."""
+        if not getattr(self, "_dn_fused_conv_decode", False):
+            return 0
+        if not can_run_kernel(hidden_states):
+            return 0
+        if self.key_dim != 128 or self.value_dim != 128:
+            return 0
+        if self.recurrent_state.dtype != torch.bfloat16:
+            return 0
+        hk = self.num_key_heads_per_rank
+        hv = self.num_value_heads_per_rank
+        if hk <= 0 or hv <= 0 or hv % hk != 0 or (2 * hk + hv) > _BATCHED_DECODE_MAX_ROWS:
+            return 0
+        batch = hidden_states.shape[0]
+        row_bytes = hv * self.value_dim * self.recurrent_state.element_size()
+        for grid in _decode_kernel_grids():
+            if (
+                batch % grid == 0
+                and batch // grid * row_bytes <= _INPLACE_DECODE_MAX_STATE_BYTES
+            ):
+                return grid
+        return 0
+
     def _inplace_decode_grid(self, query: torch.Tensor) -> int:
         """Return the grid of the in-place decode kernel for query (B, ...), or 0 if it cannot run."""
         if not can_run_kernel(query):
@@ -1649,6 +1698,7 @@ class Qwen3_5DeltaNet(nn.Module):
             slot_idx.to(torch.int32).reshape(B, 1),
             torch.eye(128, dtype=torch.float32, device=query.device),
             norm_eps=float(self.group_norm.variance_epsilon),
+            fast_bf16=getattr(self, "_dn_decode_fast_bf16", False),
         )
         if envs.VLLM_NEURON_CPU_MODE:
             # The NKI simulator returns a copy of the buffer. On the device the
@@ -2014,6 +2064,10 @@ class Qwen3_5DeltaNet(nn.Module):
             torch.matmul(hidden_states, self.z_proj_weight),
         )
 
+    def _project_inputs_fused(self, hidden_states):
+        qkv, z = self._project_inputs(hidden_states)
+        return torch.cat([qkv, z], dim=-1)
+
     def _project_output(self, output):
         return torch.matmul(output, self.o_proj_weight)
 
@@ -2067,6 +2121,52 @@ class Qwen3_5DeltaNet(nn.Module):
             slot_idx = torch.arange(batch_size, device=hidden_states.device)
         else:
             slot_idx = batch_slot_indices
+
+        # ── Fast fused in-place decode path (conv1d + SiLU + GQA + recurrence + gated norm) ──
+        _use_fused_decode = (
+            not is_prefill
+            and deltanet_snapshot_rows is None
+            and getattr(self, "_dn_decode_kernel", "v1") == "inplace"
+            and os.environ.get("VLLM_NEURON_DISABLE_NKI_DELTANET", "") != "1"
+            and os.environ.get("VLLM_NEURON_NKI_DECODE", "1") == "1"
+        )
+        _fused_grid = (
+            self._fused_conv_decode_grid(hidden_states) if _use_fused_decode else 0
+        )
+        if _fused_grid:
+            from vllm_neuron.nki.deltanet.decode_conv_and_recurrent_inplace import (
+                deltanet_conv_and_decode_inplace,
+            )
+
+            qkvz = self._project_inputs_fused(hidden_states)
+            a = torch.matmul(hidden_states, self.a_proj_weight)
+            b = torch.matmul(hidden_states, self.b_proj_weight)
+            output, new_conv_state, new_rec_state = wrap_nki(
+                deltanet_conv_and_decode_inplace
+            )[_fused_grid](
+                qkvz.contiguous(),
+                a.contiguous(),
+                b.contiguous(),
+                self.conv_weight.squeeze(1).contiguous(),
+                self.conv_state,
+                self.a_log.float().reshape(self.num_value_heads_per_rank, 1).contiguous(),
+                self.dt_bias.float().reshape(self.num_value_heads_per_rank, 1).contiguous(),
+                self.group_norm.weight.float().reshape(1, self.value_dim).contiguous(),
+                self.recurrent_state,
+                slot_idx.to(torch.int32).reshape(batch_size, 1).contiguous(),
+                torch.eye(128, dtype=torch.float32, device=hidden_states.device),
+                Hk=self.num_key_heads_per_rank,
+                norm_eps=float(self.group_norm.variance_epsilon),
+                fast_bf16=getattr(self, "_dn_decode_fast_bf16", False),
+            )
+            if envs.VLLM_NEURON_CPU_MODE:
+                with torch.no_grad():
+                    self.conv_state.copy_(new_conv_state)
+                    self.recurrent_state.copy_(new_rec_state)
+            output = self._project_output(output.to(self.dtype).reshape(tokens, -1))
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+            return output
 
         # ── Projections ──
         qkv, z = self._project_inputs(hidden_states)
@@ -2167,24 +2267,44 @@ class Qwen3_5DeltaNet(nn.Module):
                 # [1, qkv_per_rank, tokens] -> [tokens, qkv_per_rank]
                 qkv_post_conv = qkv_post_conv.squeeze(0).transpose(0, 1)
         else:
-            # Decode: [B, qkv_per_rank, 1] — each request has 1 new token
-            qkv_3d = qkv.unsqueeze(-1)  # [B, qkv_per_rank, 1]
-            conv_state = self.conv_state[slot_idx]  # [B, qkv_per_rank, kernel-1]
-            conv_input = torch.cat(
-                [conv_state, qkv_3d], dim=-1
-            )  # [B, qkv_per_rank, kernel]
+            conv_grid = self._conv_decode_inplace_grid(qkv)
+            if conv_grid:
+                from vllm_neuron.nki.deltanet.decode_conv_inplace import (
+                    deltanet_conv_decode_inplace,
+                )
 
-            # Manual depthwise conv: sum over kernel_size dimension
-            w = self.conv_weight.squeeze(1)  # [qkv_per_rank, kernel_size]
-            conv_out = (conv_input * w.unsqueeze(0)).sum(
-                dim=-1, keepdim=True
-            )  # [B, qkv_per_rank, 1]
+                qkv_post_conv, new_conv_state = wrap_nki(
+                    deltanet_conv_decode_inplace
+                )[conv_grid](
+                    qkv.contiguous(),
+                    self.conv_weight.squeeze(1).contiguous(),
+                    self.conv_state,
+                    slot_idx.to(torch.int32).reshape(batch_size, 1).contiguous(),
+                )
+                if envs.VLLM_NEURON_CPU_MODE:
+                    with torch.no_grad():
+                        self.conv_state.copy_(new_conv_state)
+            else:
+                # Decode: [B, qkv_per_rank, 1] — each request has 1 new token
+                qkv_3d = qkv.unsqueeze(-1)  # [B, qkv_per_rank, 1]
+                conv_state = self.conv_state[slot_idx]  # [B, qkv_per_rank, kernel-1]
+                conv_input = torch.cat(
+                    [conv_state, qkv_3d], dim=-1
+                )  # [B, qkv_per_rank, kernel]
 
-            # Update conv state: shift in new token
-            new_conv_state = conv_input[:, :, -(self.conv_kernel - 1) :].contiguous()
-            self._write_decode_conv_state(slot_idx, new_conv_state)
-            # [B, qkv_per_rank, 1] → squeeze → [B, qkv_per_rank] = [tokens, qkv_per_rank]
-            qkv_post_conv = F.silu(conv_out.squeeze(-1))  # [B, qkv_per_rank]
+                # Manual depthwise conv: sum over kernel_size dimension
+                w = self.conv_weight.squeeze(1)  # [qkv_per_rank, kernel_size]
+                conv_out = (conv_input * w.unsqueeze(0)).sum(
+                    dim=-1, keepdim=True
+                )  # [B, qkv_per_rank, 1]
+
+                # Update conv state: shift in new token
+                new_conv_state = conv_input[
+                    :, :, -(self.conv_kernel - 1) :
+                ].contiguous()
+                self._write_decode_conv_state(slot_idx, new_conv_state)
+                # [B, qkv_per_rank, 1] → squeeze → [B, qkv_per_rank] = [tokens, qkv_per_rank]
+                qkv_post_conv = F.silu(conv_out.squeeze(-1))  # [B, qkv_per_rank]
 
         # ── Split Q, K, V from post-conv output ──
         q_size = self.num_key_heads_per_rank * self.key_dim
@@ -2206,64 +2326,6 @@ class Qwen3_5DeltaNet(nn.Module):
             batch_size, seq_len, self.num_value_heads_per_rank, self.value_dim
         )
 
-        # ── Gating: beta and g ──
-        beta = b.reshape(batch_size, seq_len, self.num_value_heads_per_rank).sigmoid()
-        g = -self.a_log.float().exp() * F.softplus(
-            a.reshape(batch_size, seq_len, self.num_value_heads_per_rank).float()
-            + self.dt_bias.float()
-        )
-
-        # ── Neutralize padding positions (prevents recurrent state corruption) ──
-        # deltanet_padding_mask: [T] bf16 tensor, 1.0 for real tokens, 0.0 for padding.
-        # Passed as a direct argument (not self.) so Dynamo traces it as a graph input.
-        #
-        # torch.where, not `x * mask`. A padded row carries whatever the attention
-        # layers computed from unwritten cache slots, and that can overflow bf16 to
-        # Inf. Then g = -Inf, and -Inf * 0 is NaN, exp(NaN) is NaN, and the state
-        # is lost for every real token that follows. Zeroing q, k and v as well
-        # keeps the update k @ ((v - kv_mem) * beta) at 0 * 0 instead of 0 * Inf.
-        if is_prefill:
-            is_real = deltanet_padding_mask.reshape(batch_size, seq_len, 1) != 0
-            g = torch.where(is_real, g, torch.zeros_like(g))
-            beta = torch.where(is_real, beta, torch.zeros_like(beta))
-            is_real_h = is_real.unsqueeze(-1)
-            query = torch.where(is_real_h, query, torch.zeros_like(query))
-            key = torch.where(is_real_h, key, torch.zeros_like(key))
-            value = torch.where(is_real_h, value, torch.zeros_like(value))
-
-        # The v2 prefill kernel reads q and k for each k-head and v in the model
-        # dtype, so keep them before the GQA repeat and the float32 cast.
-        query_kh, key_kh, value_md = query, key, value
-
-        # ── Expand K heads to match V heads (factor = num_v_heads / num_k_heads) ──
-        head_repeat = self.num_value_heads_per_rank // self.num_key_heads_per_rank
-        if head_repeat > 1:
-            query = (
-                query.unsqueeze(3)
-                .expand(-1, -1, -1, head_repeat, -1)
-                .reshape(
-                    batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
-                )
-            )
-            key = (
-                key.unsqueeze(3)
-                .expand(-1, -1, -1, head_repeat, -1)
-                .reshape(
-                    batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
-                )
-            )
-
-        # Convert to (B, H, S, dim) and convert to float32 for recurrence.
-        # A decode step takes the reshape path. See _swap_adjacent_dims.
-        query = _swap_adjacent_dims(query).float()
-        key = _swap_adjacent_dims(key).float()
-        value = _swap_adjacent_dims(value).float()
-        g = _swap_adjacent_dims(g).float()
-        beta = _swap_adjacent_dims(beta).float()
-
-        # ── Delta Rule Recurrence ──
-        recurrent_state = self.recurrent_state[slot_idx]
-
         _use_nki_deltanet = (
             can_run_kernel(query)
             and not os.environ.get("VLLM_NEURON_DISABLE_NKI_DELTANET", "") == "1"
@@ -2275,113 +2337,166 @@ class Qwen3_5DeltaNet(nn.Module):
             _use_nki_deltanet and os.environ.get("VLLM_NEURON_NKI_DECODE", "1") == "1"
         )
 
-        # Do not log the resolved path here. This function is traced by Dynamo, and a
-        # Python side effect (even adding to a set to log only once) is a graph break
-        # that fails compilation. __init__ logs the toggles instead.
-        # True when the decode kernel also applies the gated norm (gdn_tkg).
-        gated_output = False
-        if is_prefill:
-            # Zero initial state for fresh sequences (position 0 = new sequence).
-            # Warmup forward passes pollute the buffer; this in-graph reset ensures
-            # the first real prefill starts clean. For chunked prefill continuations
-            # (position > 0) the buffer carries valid state from the prior chunk.
-            #
-            # The reset applies to row `slot_idx` only, which is the row of the
-            # one request of this step. A prefill step carries one request, so
-            # the position of that request decides its own reset. This reset also
-            # cleans the row after a decode warmup, which writes every row.
-            # A decode step needs no reset, because a decode is a continuation.
-            if deltanet_snapshot_rows is not None:
-                # A prefix cache hit starts from the saved state of its prefix. Its
-                # first position is not 0, so the reset below keeps this state.
-                snap_src = deltanet_snapshot_rows[:1]
-                restore = (snap_src != 0).reshape(1, 1, 1, 1)
-                recurrent_state = torch.where(
-                    restore, self.recurrent_snapshot[snap_src], recurrent_state
+        # Fast in-place decode path: skip unused beta/g/GQA/float32 and avoid
+        # emitting an unreferenced XLA gather on self.recurrent_state[slot_idx].
+        _fast_inplace_grid = (
+            self._inplace_decode_grid(query)
+            if (
+                not is_prefill
+                and _nki_decode
+                and getattr(self, "_dn_decode_kernel", "v1") == "inplace"
+                and deltanet_snapshot_rows is None
+            )
+            else 0
+        )
+        if _fast_inplace_grid:
+            output = self._nki_inplace_decode_step(
+                query, key, value, a, b, z, slot_idx, _fast_inplace_grid
+            )
+            new_recurrent_state = None
+            gated_output = True
+        else:
+            # ── Gating: beta and g ──
+            beta = b.reshape(
+                batch_size, seq_len, self.num_value_heads_per_rank
+            ).sigmoid()
+            g = -self.a_log.float().exp() * F.softplus(
+                a.reshape(batch_size, seq_len, self.num_value_heads_per_rank).float()
+                + self.dt_bias.float()
+            )
+
+            # ── Neutralize padding positions (prevents recurrent state corruption) ──
+            if is_prefill:
+                is_real = deltanet_padding_mask.reshape(batch_size, seq_len, 1) != 0
+                g = torch.where(is_real, g, torch.zeros_like(g))
+                beta = torch.where(is_real, beta, torch.zeros_like(beta))
+                is_real_h = is_real.unsqueeze(-1)
+                query = torch.where(is_real_h, query, torch.zeros_like(query))
+                key = torch.where(is_real_h, key, torch.zeros_like(key))
+                value = torch.where(is_real_h, value, torch.zeros_like(value))
+
+            # The v2 prefill kernel reads q and k for each k-head and v in the model
+            # dtype, so keep them before the GQA repeat and the float32 cast.
+            query_kh, key_kh, value_md = query, key, value
+
+            # ── Expand K heads to match V heads (factor = num_v_heads / num_k_heads) ──
+            head_repeat = self.num_value_heads_per_rank // self.num_key_heads_per_rank
+            if head_repeat > 1:
+                query = (
+                    query.unsqueeze(3)
+                    .expand(-1, -1, -1, head_repeat, -1)
+                    .reshape(
+                        batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
+                    )
                 )
-            if positions is not None:
-                reset_mask = (positions[:1].long() == 0).reshape(1, 1, 1, 1)
-                # torch.where, not `state * (1 - mask)`: a warmup pass can leave
-                # NaN or Inf in the buffer and NaN * 0 is still NaN, which then
-                # poisons every real request that follows.
-                recurrent_state = torch.where(
-                    reset_mask, torch.zeros_like(recurrent_state), recurrent_state
+                key = (
+                    key.unsqueeze(3)
+                    .expand(-1, -1, -1, head_repeat, -1)
+                    .reshape(
+                        batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
+                    )
                 )
 
-            if _nki_prefill and getattr(self, "_dn_prefill_kernel", "v1") == "v2":
-                output, new_recurrent_state = self._nki_chunked_forward_v2(
-                    query_kh, key_kh, value_md, g, beta, initial_state=recurrent_state
-                )
-            elif _nki_prefill:
-                output, new_recurrent_state = self._nki_chunked_forward(
-                    query, key, value, g, beta, initial_state=recurrent_state
-                )
+            # Convert to (B, H, S, dim) and convert to float32 for recurrence.
+            # A decode step takes the reshape path. See _swap_adjacent_dims.
+            query = _swap_adjacent_dims(query).float()
+            key = _swap_adjacent_dims(key).float()
+            value = _swap_adjacent_dims(value).float()
+            g = _swap_adjacent_dims(g).float()
+            beta = _swap_adjacent_dims(beta).float()
+
+            # ── Delta Rule Recurrence ──
+            recurrent_state = self.recurrent_state[slot_idx]
+
+            # Do not log the resolved path here. This function is traced by Dynamo, and a
+            # Python side effect (even adding to a set to log only once) is a graph break
+            # that fails compilation. __init__ logs the toggles instead.
+            # True when the decode kernel also applies the gated norm (gdn_tkg).
+            gated_output = False
+            if is_prefill:
+                if deltanet_snapshot_rows is not None:
+                    snap_src = deltanet_snapshot_rows[:1]
+                    restore = (snap_src != 0).reshape(1, 1, 1, 1)
+                    recurrent_state = torch.where(
+                        restore, self.recurrent_snapshot[snap_src], recurrent_state
+                    )
+                if positions is not None:
+                    reset_mask = (positions[:1].long() == 0).reshape(1, 1, 1, 1)
+                    recurrent_state = torch.where(
+                        reset_mask, torch.zeros_like(recurrent_state), recurrent_state
+                    )
+
+                if _nki_prefill and getattr(self, "_dn_prefill_kernel", "v1") == "v2":
+                    output, new_recurrent_state = self._nki_chunked_forward_v2(
+                        query_kh, key_kh, value_md, g, beta, initial_state=recurrent_state
+                    )
+                elif _nki_prefill:
+                    output, new_recurrent_state = self._nki_chunked_forward(
+                        query, key, value, g, beta, initial_state=recurrent_state
+                    )
+                else:
+                    output, new_recurrent_state = self._chunked_forward(
+                        query, key, value, g, beta, initial_state=recurrent_state
+                    )
             else:
-                output, new_recurrent_state = self._chunked_forward(
-                    query, key, value, g, beta, initial_state=recurrent_state
+                decode_kernel = getattr(self, "_dn_decode_kernel", "v1")
+                batched_grid, batched_sizes = (
+                    self._batched_decode_groups(query_kh)
+                    if decode_kernel in ("batched", "inplace")
+                    else (0, ())
                 )
-        else:
-            decode_kernel = getattr(self, "_dn_decode_kernel", "v1")
-            # "inplace" uses the "batched" path for a batch that it cannot take.
-            batched_grid, batched_sizes = (
-                self._batched_decode_groups(query_kh)
-                if decode_kernel in ("batched", "inplace")
-                else (0, ())
-            )
-            if len(batched_sizes) > 1 and deltanet_snapshot_rows is not None:
-                # The grouped calls write the state rows in place, so they do
-                # not give the new state of the full batch for a snapshot.
-                batched_grid = 0
-            inplace_grid = (
-                self._inplace_decode_grid(query_kh)
-                if decode_kernel == "inplace" and deltanet_snapshot_rows is None
-                else 0
-            )
-            if _nki_decode and inplace_grid:
-                # The kernel writes the new state rows in place, so the write
-                # below does not occur.
-                output = self._nki_inplace_decode_step(
-                    query_kh, key_kh, value_md, a, b, z, slot_idx, inplace_grid
+                if len(batched_sizes) > 1 and deltanet_snapshot_rows is not None:
+                    batched_grid = 0
+                inplace_grid = (
+                    self._inplace_decode_grid(query_kh)
+                    if decode_kernel == "inplace" and deltanet_snapshot_rows is None
+                    else 0
                 )
-                new_recurrent_state = None
-                gated_output = True
-            elif _nki_decode and decode_kernel == "tkg":
-                output, new_recurrent_state = self._nki_tkg_decode_step(
-                    query_kh, key_kh, value_md, a, b, z, recurrent_state
-                )
-                gated_output = True
-            elif _nki_decode and batched_grid and len(batched_sizes) == 1:
-                # The model writes the new state back with an in-place index_put_
-                # (below). Keep that write. A functional index_put whose result
-                # leaves the graph gave a wrong state at batch 1 in a device test.
-                output, new_recurrent_state = self._nki_batched_decode_step(
-                    query_kh, key_kh, value_md, a, b, z, recurrent_state, batched_grid
-                )
-                gated_output = True
-            elif _nki_decode and batched_grid:
-                # The batch is too large for one call. Each call writes its state
-                # rows in place, so the write below does not occur.
-                output = self._nki_batched_decode_groups(
-                    query_kh,
-                    key_kh,
-                    value_md,
-                    a,
-                    b,
-                    z,
-                    slot_idx,
-                    batched_grid,
-                    batched_sizes,
-                )
-                new_recurrent_state = None
-                gated_output = True
-            elif _nki_decode:
-                output, new_recurrent_state = self._nki_recurrent_step(
-                    query, key, value, g, beta, recurrent_state.float()
-                )
-            else:
-                output, new_recurrent_state = self._recurrent_step(
-                    query, key, value, g, beta, recurrent_state.float()
-                )
+                if _nki_decode and inplace_grid:
+                    output = self._nki_inplace_decode_step(
+                        query_kh, key_kh, value_md, a, b, z, slot_idx, inplace_grid
+                    )
+                    new_recurrent_state = None
+                    gated_output = True
+                elif _nki_decode and decode_kernel == "tkg":
+                    output, new_recurrent_state = self._nki_tkg_decode_step(
+                        query_kh, key_kh, value_md, a, b, z, recurrent_state
+                    )
+                    gated_output = True
+                elif _nki_decode and batched_grid and len(batched_sizes) == 1:
+                    output, new_recurrent_state = self._nki_batched_decode_step(
+                        query_kh,
+                        key_kh,
+                        value_md,
+                        a,
+                        b,
+                        z,
+                        recurrent_state,
+                        batched_grid,
+                    )
+                    gated_output = True
+                elif _nki_decode and batched_grid:
+                    output = self._nki_batched_decode_groups(
+                        query_kh,
+                        key_kh,
+                        value_md,
+                        a,
+                        b,
+                        z,
+                        slot_idx,
+                        batched_grid,
+                        batched_sizes,
+                    )
+                    new_recurrent_state = None
+                    gated_output = True
+                elif _nki_decode:
+                    output, new_recurrent_state = self._nki_recurrent_step(
+                        query, key, value, g, beta, recurrent_state.float()
+                    )
+                else:
+                    output, new_recurrent_state = self._recurrent_step(
+                        query, key, value, g, beta, recurrent_state.float()
+                    )
 
         if new_recurrent_state is not None:
             # Write back updated state via index_put_ so the aliasing pass

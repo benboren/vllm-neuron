@@ -143,6 +143,9 @@ class Qwen3_5DeltaNetFp8(bf16.Qwen3_5DeltaNet):
         out = _qkv(hidden_states, self.qkvz_proj_weight, self.qkvz_proj_scale, self.nki_qkv)
         return out[:, :self.qkv_width], out[:, self.qkv_width:]
 
+    def _project_inputs_fused(self, hidden_states):
+        return _qkv(hidden_states, self.qkvz_proj_weight, self.qkvz_proj_scale, self.nki_qkv)
+
     def _project_output(self, output):
         return _output(output, self.o_proj_weight, self.o_proj_scale, self.nki_oproj)
 

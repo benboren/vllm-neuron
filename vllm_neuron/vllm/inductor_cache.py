@@ -162,6 +162,7 @@ def _collect_buckets(*configs: Any) -> dict[str, Any]:
 _KERNEL_ENV_PREFIXES = (
     "VLLM_NEURON_ATTN_",
     "VLLM_NEURON_QWEN3_5_",
+    "VLLM_NEURON_BACKEND_",
 )
 
 
