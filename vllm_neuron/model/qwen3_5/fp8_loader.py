@@ -17,6 +17,9 @@ from torch import nn
 
 from vllm_neuron.utils import weight_loader
 
+# Bump when model-side checkpoint mappings or packed weight layouts change.
+_FP8_WEIGHT_LAYOUT_VERSION = "qwen3_5_fp8_v2"
+
 logger = logging.getLogger(__name__)
 
 
@@ -28,23 +31,58 @@ def _install(module, name, value):
     setattr(module, name, value)
 
 
+def _load_attention_projections(attn, base, read, rank, assign_projection_fn):
+    """Split the interleaved query/gate heads and fuse this TP rank's QKV."""
+    factor = 2 if attn.has_output_gate else 1
+    size = factor * attn.q_size
+    qg = read(base + "q_proj.weight")[rank * size : (rank + 1) * size]
+    heads = qg.reshape(-1, factor * attn.head_dim, attn.hidden_size)
+    query = heads[:, : attn.head_dim].reshape(attn.q_size, -1)
+    if attn.has_output_gate:
+        assign_projection_fn(
+            attn,
+            "gate_proj",
+            heads[:, attn.head_dim :].reshape(attn.q_size, -1).T,
+        )
+    kv_rank = rank // attn.num_kv_replicas
+    rows = slice(kv_rank * attn.kv_size, (kv_rank + 1) * attn.kv_size)
+    kv = [read(base + proj + ".weight")[rows] for proj in ("k_proj", "v_proj")]
+    assign_projection_fn(attn, "qkv_proj", torch.cat([query, *kv]).T)
+
+
 def _cache_path(root, files, model, cache_dir, assign):
-    from . import model_bf16, model_fp8
+    from . import model_fp8
 
     # Custom callbacks can depend on arbitrary process state.
     if assign is not model_fp8._assign_projection:
         return None
     digest = hashlib.sha256()
-    for source in (
-        __file__,
-        model_fp8.__file__,
-        model_bf16.__file__,
-        weight_loader.__file__,
-    ):
+    for source in (__file__, weight_loader.__file__):
         digest.update(Path(source).read_bytes())
     identity = [
         str(root.resolve()),
-        repr(model.config),
+        _FP8_WEIGHT_LAYOUT_VERSION,
+        {
+            name: getattr(model.config, name)
+            for name in (
+                "vocab_size",
+                "hidden_size",
+                "intermediate_size",
+                "num_hidden_layers",
+                "tie_word_embeddings",
+                "num_attention_heads",
+                "num_key_value_heads",
+                "head_dim",
+                "linear_key_head_dim",
+                "linear_value_head_dim",
+                "linear_num_key_heads",
+                "linear_num_value_heads",
+                "linear_conv_kernel_dim",
+                "attn_output_gate",
+                "layer_types",
+            )
+        },
+        str(model.config.torch_dtype),
         model.rank,
         model.world_size,
         {"fp8_lm_head": isinstance(model.lm_head, model_fp8._Fp8Head)},
@@ -180,26 +218,9 @@ def load_fp8_weights(model, checkpoint_path, device, cache_dir, assign_projectio
 
             if attn is not None:
                 base = f"{prefix}.layers.{layer}.self_attn."
-                factor = 2 if attn.has_output_gate else 1
-                size = factor * attn.q_size
-                qg = read(base + "q_proj.weight")[
-                    model.rank * size : (model.rank + 1) * size
-                ]
-                heads = qg.reshape(-1, factor * attn.head_dim, model.config.hidden_size)
-                query = heads[:, : attn.head_dim].reshape(attn.q_size, -1)
-                if attn.has_output_gate:
-                    assign_projection_fn(
-                        attn,
-                        "gate_proj",
-                        heads[:, attn.head_dim :].reshape(attn.q_size, -1).T,
-                    )
-                rank = model.rank // attn.num_kv_replicas
-                rows = slice(rank * attn.kv_size, (rank + 1) * attn.kv_size)
-                kv = [
-                    read(base + proj + ".weight")[rows] for proj in ("k_proj", "v_proj")
-                ]
-                assign_projection_fn(attn, "qkv_proj", torch.cat([query, *kv]).T)
-                del qg, heads, query, kv
+                _load_attention_projections(
+                    attn, base, read, model.rank, assign_projection_fn
+                )
         if target:
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)

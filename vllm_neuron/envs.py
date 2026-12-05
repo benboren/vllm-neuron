@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_DISABLE_PARALLEL_TRACE: bool = False
     VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL: bool = False
     VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192: bool = False
+    VLLM_NEURON_MTP_MAX_PREFILL_TOKENS: int | None = None
+    VLLM_NEURON_MTP_PAD_B1_TO_B2: bool = False
     # Select a guard filter for torch.compile. See
     # get_precompile_guard_filter_fn(). "" keeps every guard.
     VLLM_NEURON_PRECOMPILE_GUARD_FILTER: str = ""
@@ -184,6 +186,13 @@ def maybe_convert_int(value: str | None) -> int | None:
     if value is None:
         return None
     return int(value)
+
+
+def _positive_int(name: str) -> int | None:
+    limit = maybe_convert_int(os.getenv(name))
+    if limit is not None and limit < 1:
+        raise ValueError(f"{name} must be at least 1")
+    return limit
 
 
 def optional_perf_int(name: str) -> int:
@@ -342,6 +351,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192": lambda: bool(
         maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192"))
+    ),
+    "VLLM_NEURON_MTP_MAX_PREFILL_TOKENS": lambda: _positive_int(
+        "VLLM_NEURON_MTP_MAX_PREFILL_TOKENS"
+    ),
+    "VLLM_NEURON_MTP_PAD_B1_TO_B2": lambda: bool(
+        maybe_convert_bool(os.getenv("VLLM_NEURON_MTP_PAD_B1_TO_B2"))
     ),
     # Minimum KV budget (GiB) guardrail
     "VLLM_NEURON_MIN_KV_BUDGET_GIB": lambda: (

@@ -292,3 +292,66 @@ def test_fp8_head_shard():
     assert quant.proj_weight.shape == (128, 256)
     assert quant.proj_scale.shape == (1, 256)
     assert cosine(quant(x), head(x)) > 0.995
+
+
+def test_verify_sampling_positions():
+    metadata = SimpleNamespace(cu_num_draft_tokens=torch.tensor([5]))
+    hidden = torch.arange(6 * 128).reshape(6, 128).bfloat16()
+    hidden[3] = torch.nan
+    positions = torch.tensor([5, 1, 0, 2, 1, 1])
+    select = model_bf16._logits_row_selector(False, metadata, len(hidden), 4)
+    assert select is model_bf16._select_verify_rows
+    assert torch.equal(select(hidden, 0, positions), hidden[positions])
+    assert model_bf16._logits_row_selector(True, metadata, 6, 4) is torch.index_select
+    for batch in (1, 2, 4):
+        for steps in (7, 8, 9):
+            tokens = batch * steps
+            metadata = SimpleNamespace(cu_num_draft_tokens=torch.arange(1, batch + 1) * (steps - 1))
+            select = model_bf16._logits_row_selector(False, metadata, tokens, 4)
+            assert select is model_bf16._select_verify_rows
+            hidden = torch.randn(tokens, 128, dtype=torch.bfloat16)
+            positions = torch.arange(tokens).flip(0)
+            positions[-2:] = 0
+            assert torch.equal(select(hidden, 0, positions), hidden[positions])
+
+
+@pytest.mark.skipif(
+    envs.VLLM_NEURON_CPU_MODE or not Path("/dev/neuron0").exists(),
+    reason="requires Trainium2",
+)
+@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("steps", [7, 8, 9])
+@torch.no_grad()
+def test_verify_rows_after_rmsnorm_neuron(batch, steps):
+    tokens = batch * steps
+    norm = model_bf16.Qwen3_5RMSNorm(5120, 1e-6, torch.bfloat16)
+    norm.weight.copy_(torch.linspace(-0.5, 0.5, 5120))
+    norm.to("neuron:0")
+    metadata = SimpleNamespace(cu_num_draft_tokens=torch.arange(1, batch + 1) * (steps - 1))
+    select = model_bf16._logits_row_selector(False, metadata, tokens, 4)
+    assert select is model_bf16._select_verify_rows
+
+    def forward(x, positions):
+        hidden = norm(x)
+        return hidden, select(hidden, 0, positions)
+
+    compiled = torch.compile(
+        forward,
+        backend=envs.get_compile_backend_name(),
+        dynamic=False,
+        fullgraph=True,
+        options={
+            "compiler_args": [
+                "-O2",
+                "--logical-nc-config=2",
+                "--auto-cast=none",
+                "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10",
+            ]
+        },
+    )
+    gen = torch.Generator().manual_seed(867)
+    x = torch.randn(tokens, 5120, dtype=torch.bfloat16, generator=gen).to("neuron:0")
+    repeated = torch.tensor([tokens - 1, 1, 0, 2] + [1] * (tokens - 4))
+    for positions in (torch.arange(tokens), repeated):
+        hidden, picked = compiled(x, positions.to(x.device))
+        assert torch.equal(picked.cpu(), hidden.cpu()[positions])

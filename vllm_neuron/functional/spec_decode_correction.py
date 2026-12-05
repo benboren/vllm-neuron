@@ -125,15 +125,16 @@ def _compute_slot_mapping_per_token(
         block_size: Number of slots per block.
 
     Returns:
-        Slot indices ``[total_scheduled]`` int64. ``-1`` where the looked-up
-        block is the inactive-block sentinel (``-1``), so the attention
-        kernel DMA-skips that position.
+        Slot indices ``[total_scheduled]`` int64, or ``-1`` for positions
+        outside the request's table and unallocated blocks.
     """
-    block_numbers = positions.to(torch.int64) // block_size  # [total_scheduled]
+    pos64 = positions.to(torch.int64)
     max_blocks = block_table_tensor.shape[1]
-    flat_idx = req_indices_per_token * max_blocks + block_numbers
-    block_ids = block_table_tensor.view(-1)[flat_idx]  # [total_scheduled]
-    slot = block_ids.to(torch.int64) * block_size + (
-        positions.to(torch.int64) % block_size
-    )
-    return torch.where(block_ids < 0, torch.full_like(slot, -1), slot)
+    raw_block_numbers = pos64 // block_size
+    valid = (pos64 >= 0) & (raw_block_numbers < max_blocks)
+    safe_pos = pos64.clamp_min(0)
+    safe_block_numbers = raw_block_numbers.clamp(0, max_blocks - 1)
+    flat_idx = req_indices_per_token * max_blocks + safe_block_numbers
+    block_ids = block_table_tensor.view(-1)[flat_idx]
+    slot = block_ids.to(torch.int64) * block_size + (safe_pos % block_size)
+    return torch.where((~valid) | (block_ids < 0), torch.full_like(slot, -1), slot)

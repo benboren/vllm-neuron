@@ -30,6 +30,7 @@ a cache hit at runtime.
 from __future__ import annotations
 
 import functools
+import inspect
 
 import torch
 
@@ -73,6 +74,8 @@ def async_speculative_decoding(cls: type) -> type:
     """
     original_forward = cls.forward
 
+    positional_names = tuple(inspect.signature(original_forward).parameters)[1:]
+
     # Record the owner now. The code below replaces cls.forward, which hides
     # whether this class owned forward or inherited it from a base class.
     cls_owns_forward = cls.__dict__.get("forward") is original_forward
@@ -89,6 +92,16 @@ def async_speculative_decoding(cls: type) -> type:
         req_indices_per_token=None,
         **kwargs,
     ):
+        if len(args) > 1:
+            # Normalize positional model calls before applying the runner's
+            # keyword-based correction. Compiled runner calls already use kwargs.
+            kwargs.update(zip(positional_names[1:], args[1:]))
+            positions = kwargs.pop("positions", positions)
+            attn_metadata = kwargs.pop("attn_metadata", attn_metadata)
+            spec_decode_metadata = kwargs.pop(
+                "spec_decode_metadata", spec_decode_metadata
+            )
+            args = args[:1]
         # Prologue: on-device num_computed_tokens correction. Only runs
         # when the runner injected the prev-step kwargs (async decode
         # path). Each branch traces a separate graph by shape; warmup
@@ -109,6 +122,11 @@ def async_speculative_decoding(cls: type) -> type:
                 )
             )
 
+        if prev_sampled_token_ids is not None and getattr(
+            self, "uses_deltanet_rollback", False
+        ):
+            kwargs["prev_sampled_token_ids"] = prev_sampled_token_ids
+            kwargs["prev_num_draft_tokens"] = prev_num_draft_tokens
         result = original_forward(
             self,
             *args,
@@ -119,7 +137,10 @@ def async_speculative_decoding(cls: type) -> type:
         )
 
         # Epilogue: append last-accepted token only on spec-decode steps.
-        if spec_decode_metadata is None:
+        if spec_decode_metadata is None or (
+            getattr(self, "uses_deltanet_rollback", False)
+            and self.on_device_sampling_config is None
+        ):
             return result
 
         rejection_sampled = result[0] if isinstance(result, tuple) else result

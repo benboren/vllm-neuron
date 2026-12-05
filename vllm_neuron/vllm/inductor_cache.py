@@ -160,6 +160,9 @@ def _collect_buckets(*configs: Any) -> dict[str, Any]:
 
 
 _KERNEL_ENV_PREFIXES = (
+    "VLLM_NEURON_MTP_DRAFT_VOCAB_SIZE",
+    "VLLM_NEURON_MTP_MAX_PREFILL_TOKENS",
+    "VLLM_NEURON_MTP_PREFILL_SINGLE_MODULE_BUCKETS",
     "VLLM_NEURON_ATTN_",
     "VLLM_NEURON_QWEN3_5_",
     "VLLM_NEURON_BACKEND_",
@@ -258,7 +261,7 @@ def build_fingerprint_inputs(
         ...                  "compiler_options", "versions", "neff_cache_dir"}  # doctest: +SKIP
         True
     """
-    return {
+    inputs = {
         "config_hash": vllm_config.compute_hash(),
         "buckets": _collect_buckets(neuron_config, encoder_neuron_config),
         "platform_target": _platform_target(),
@@ -266,6 +269,9 @@ def build_fingerprint_inputs(
         "versions": _versions(),
         "neff_cache_dir": _neff_cache_dir(),
     }
+    if envs.VLLM_NEURON_MTP_PAD_B1_TO_B2:
+        inputs["mtp_pad_b1_to_b2"] = True
+    return inputs
 
 
 def compute_fingerprint(inputs: dict[str, Any]) -> str:

@@ -1935,7 +1935,9 @@ class NeuronWorker(WorkerBase):
                     graph_type="decode",
                 )
             )
-            if spec_decode_enabled:
+        if spec_decode_enabled:
+            # Group heavy traces first to spread them across round-robin lanes.
+            for batch_size, ctx_bucket in targets:
                 # Target model decode WITHOUT spec decode — separate
                 # cache key, different decode_token_threshold.
                 kwargs_no_spec = self.model_runner._build_decode_synthetic_inputs(
@@ -2320,6 +2322,14 @@ class NeuronWorker(WorkerBase):
                     f"with kv_segment_size {kv_seg_size}. Error: {e}"
                 ) from e
 
+    def _drafter_decode_targets(self, targets):
+        if envs.VLLM_NEURON_MTP_PAD_B1_TO_B2 and getattr(
+            self.model_runner.drafter, "pad_b1_to_b2", False
+        ):
+            # Keep B2 at the max-context fallback even if only target B1 survived.
+            return list(dict.fromkeys((max(2, batch), ctx) for batch, ctx in targets))
+        return list(dict.fromkeys(targets))
+
     def _build_drafter_trace_jobs(
         self,
         prefill_buckets: list[tuple[int, int]],
@@ -2331,12 +2341,19 @@ class NeuronWorker(WorkerBase):
         """
         runner = self.model_runner
         args = []
-        for bucket_size, kv_seg_size in sorted(prefill_buckets, reverse=True):
+        limit = envs.VLLM_NEURON_MTP_MAX_PREFILL_TOKENS
+        for bucket_size, kv_seg_size in sorted(set(prefill_buckets), reverse=True):
+            if (
+                limit is not None and bucket_size > limit
+                and runner.speculative_config.method == "mtp"
+            ):
+                continue
             inputs = runner._build_prefill_synthetic_inputs(bucket_size, kv_seg_size)
             args.append((bucket_size, 1, inputs["attn_metadata"]))
         # Each request carries the bonus token plus the speculative tokens.
         tokens_per_req = 1 + runner.speculative_config.num_speculative_tokens
-        for batch_size, ctx_bucket in sorted(decode_targets, reverse=True):
+        draft_targets = self._drafter_decode_targets(decode_targets)
+        for batch_size, ctx_bucket in sorted(draft_targets, reverse=True):
             num_tokens = batch_size * tokens_per_req
             attn_metadata = runner._build_warmup_attention_metadata(
                 num_tokens=num_tokens, num_reqs=batch_size, ctx_bucket=ctx_bucket
@@ -2360,7 +2377,13 @@ class NeuronWorker(WorkerBase):
                 "_extract_prefill_drafter_graphs called without a drafter "
                 "attached; gate the call on self.model_runner.drafter."
             )
+        limit = envs.VLLM_NEURON_MTP_MAX_PREFILL_TOKENS
         for bucket_size, kv_seg_size in buckets:
+            if (
+                limit is not None and bucket_size > limit
+                and self.model_runner.speculative_config.method == "mtp"
+            ):
+                continue
             kwargs = self.model_runner._build_prefill_synthetic_inputs(
                 bucket_size, kv_seg_size
             )
@@ -2563,7 +2586,7 @@ class NeuronWorker(WorkerBase):
                 "attached; gate the call on self.model_runner.drafter."
             )
         num_spec_tokens = runner.speculative_config.num_speculative_tokens
-        for batch_size, ctx_bucket in targets:
+        for batch_size, ctx_bucket in self._drafter_decode_targets(targets):
             draft_num_tokens = batch_size * (1 + num_spec_tokens)
             draft_attn_metadata = runner._build_warmup_attention_metadata(
                 num_tokens=draft_num_tokens,
