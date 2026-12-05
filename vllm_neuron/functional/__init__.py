@@ -13,6 +13,8 @@ from .attention.qkv import qkv_proj
 from .attention.o_proj import o_proj
 from .attention.attention_cte import flash_attention
 from .attention.attention_segmented_cte import (
+    compact_segmented_attention,
+    supports_compact_prefill,
     segmented_attention,
     segmented_attention_cp,
 )
@@ -103,6 +105,8 @@ __all__ = [
     "rmsnorm_router_topk_tkg",
     "router",
     "sample",
+    "compact_segmented_attention",
+    "supports_compact_prefill",
     "segmented_attention",
     "segmented_attention_cp",
     "slice_affinities_from_packed",

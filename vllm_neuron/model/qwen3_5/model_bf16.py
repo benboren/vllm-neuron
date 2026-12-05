@@ -30,6 +30,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.parallel_state import get_tp_group
 from transformers import PretrainedConfig
 
@@ -44,6 +45,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.dtype_utils import kv_cache_dtype_str_to_dtype
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
@@ -352,7 +354,7 @@ class Qwen3_5FullAttention(nn.Module):
         self.num_attention_heads = config.num_attention_heads  # 24
         self.num_key_value_heads = config.num_key_value_heads  # 4
         self.scaling = config.head_dim**-0.5
-
+        self.compact_prefill_layers = config.num_hidden_layers if envs.VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL else 0
         # >>> PARALLELISM: TP group setup <<<
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -407,6 +409,17 @@ class Qwen3_5FullAttention(nn.Module):
         # KV caches bound externally
         self.k_cache = None
         self.v_cache = None
+
+        config_context = get_current_vllm_config_or_none()
+        self.kv_cache_dtype = (
+            kv_cache_dtype_str_to_dtype(
+                config_context.cache_config.cache_dtype, config_context.model_config
+            )
+            if config_context is not None
+            else self.dtype
+        )
+        self.register_buffer("k_scale", None, persistent=False)
+        self.register_buffer("v_scale", None, persistent=False)
 
         # Resolve the decode kernel here, before tracing. forward_decode() reads
         # the attribute, because a read of the envs module in a traced function
@@ -535,38 +548,28 @@ class Qwen3_5FullAttention(nn.Module):
         cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
-
-        k_flat = self._kv_for_cache(k.reshape(-1, self.head_dim).to(self.k_cache.dtype))
-        v_flat = self._kv_for_cache(v.reshape(-1, self.head_dim).to(self.v_cache.dtype))
-
-        head_indices_for_put = torch.arange(
-            self.num_key_value_heads_per_rank,
-            dtype=torch.long,
-            device=hidden_states.device,
-        ).repeat_interleave(slot_mapping.shape[0])
-        block_indices_for_put = block_indices.repeat(self.num_key_value_heads_per_rank)
-        position_indices_for_put = position_indices.repeat(
-            self.num_key_value_heads_per_rank
-        )
-
-        self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            k_flat,
-        )
-        self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            v_flat,
-        )
+        self._write_kv(k, v, slot_mapping, block_size)
 
         if kv_segment_size:
-            # Segmented (chunked) prefill. This chunk's Q must attend to every
-            # token of the request written so far, not only to this chunk. Read
-            # K/V back from the paged cache (the index_put_ above already stored
-            # this chunk); cached_seq_len is the token count of the earlier
-            # chunks. GQA head expansion happens inside segmented_attention.
-            attn_output = NF.segmented_attention(
+            attend = NF.segmented_attention
+            if self.layer_idx < self.compact_prefill_layers and NF.supports_compact_prefill(
+                q, self.k_cache, self.v_cache, block_table, block_size, kv_segment_size
+            ):
+                attend = NF.compact_segmented_attention
+            scale_args = {}
+            if self.k_cache.ndim == 5:
+                scale_args = {
+                    "fp8_packed": True,
+                    "k_scale": self.k_scale.float()
+                    .reciprocal()
+                    .expand(128, 1)
+                    .contiguous(),
+                    "v_scale": self.v_scale.float()
+                    .reciprocal()
+                    .expand(128, 1)
+                    .contiguous(),
+                }
+            attn_output = attend(
                 q,
                 k_cache=self.k_cache,
                 v_cache=self.v_cache,
@@ -577,6 +580,7 @@ class Qwen3_5FullAttention(nn.Module):
                 scale=self.scaling,
                 tp_q=True,
                 tp_out=True,
+                **scale_args,
             )  # [Nh, Dh, T]
         else:
             # Single-shot prefill: the chunk is the whole request.
@@ -663,28 +667,8 @@ class Qwen3_5FullAttention(nn.Module):
         q, k = apply_partial_rotary_pos_emb(q, k, cos, sin, self.rotary_dim)
 
         # KV cache update
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
-        num_tokens = slot_mapping.shape[0]
-
-        k_flat = self._kv_for_cache(k.reshape(-1, self.head_dim).to(self.k_cache.dtype))
-        v_flat = self._kv_for_cache(v.reshape(-1, self.head_dim).to(self.v_cache.dtype))
-
+        k_flat, v_flat = self._write_kv(k, v, slot_mapping, block_size)
         nkh = self.num_key_value_heads_per_rank
-        head_indices_for_put = torch.arange(
-            nkh, dtype=torch.long, device=hidden_states.device
-        ).repeat_interleave(num_tokens)
-        block_indices_for_put = block_indices.repeat(nkh)
-        position_indices_for_put = position_indices.repeat(nkh)
-
-        self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            k_flat,
-        )
-        self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            v_flat,
-        )
 
         if (
             getattr(self, "_attn_decode_kernel", "torch") == "tkg"
@@ -721,16 +705,25 @@ class Qwen3_5FullAttention(nn.Module):
         # _swap_adjacent_dims takes the reshape path when this rank holds 1 key
         # head. It then saves a copy of the full gathered cache.
         block_ids = block_table.clamp_min(0).reshape(-1)
+        k_blocks = self.k_cache[block_ids]
+        v_blocks = self.v_cache[block_ids]
+        if self.k_cache.dtype == torch.float8_e4m3fn:
+            if k_blocks.ndim == 5:
+                k_blocks = k_blocks.transpose(-1, -2)
+            if self.k_scale is not None:
+                k_blocks = (k_blocks.float() / self.k_scale).to(q.dtype)
+            else:
+                k_blocks = k_blocks.to(q.dtype)
+            if self.v_scale is not None:
+                v_blocks = (v_blocks.float() / self.v_scale).to(q.dtype)
+            else:
+                v_blocks = v_blocks.to(q.dtype)
         k_gathered = _swap_adjacent_dims(
-            self.k_cache[block_ids].reshape(
-                B, max_blocks, nkh, block_size, self.head_dim
-            )
+            k_blocks.reshape(B, max_blocks, nkh, block_size, self.head_dim)
         ).reshape(B, nkh, S_ctx, self.head_dim)
 
         v_gathered = _swap_adjacent_dims(
-            self.v_cache[block_ids].reshape(
-                B, max_blocks, nkh, block_size, self.head_dim
-            )
+            v_blocks.reshape(B, max_blocks, nkh, block_size, self.head_dim)
         ).reshape(B, nkh, S_ctx, self.head_dim)
 
         # Unwritten slots inside the gathered blocks can hold any bit pattern,
@@ -787,6 +780,40 @@ class Qwen3_5FullAttention(nn.Module):
             self.tp_group.all_reduce(attn_output)
 
         return attn_output
+
+    def _write_kv(self, k, v, slots, block_size):
+        k = k.reshape(-1, self.head_dim)
+        v = v.reshape(-1, self.head_dim)
+        if self.k_cache.dtype == torch.float8_e4m3fn:
+            k = self._kv_for_cache(k)
+            v = self._kv_for_cache(v)
+            if self.k_scale is not None:
+                k = k * self.k_scale
+            if self.v_scale is not None:
+                v = v * self.v_scale
+            k = k.clamp(-240.0, 240.0).to(self.k_cache.dtype)
+            v = v.clamp(-240.0, 240.0).to(self.v_cache.dtype)
+        else:
+            k = self._kv_for_cache(k.to(self.k_cache.dtype))
+            v = self._kv_for_cache(v.to(self.v_cache.dtype))
+
+        heads = self.num_key_value_heads_per_rank
+        block = (slots // block_size).repeat(heads)
+        pos = (slots % block_size).repeat(heads)
+        head = torch.arange(heads, device=slots.device).repeat_interleave(
+            slots.shape[0]
+        )
+        if self.k_cache.ndim == 5:
+            for lane in (0, 1):
+                index = (torch.where(pos % 2 == lane, block, 0), head, pos // 2)
+                stored = self.k_cache[index]
+                new = torch.where(index[0].unsqueeze(-1) != 0, k, stored[..., lane])
+                pair = (new, stored[..., 1]) if lane == 0 else (stored[..., 0], new)
+                self.k_cache.index_put_(index, torch.stack(pair, dim=-1))
+        else:
+            self.k_cache.index_put_((block, head, pos), k)
+        self.v_cache.index_put_((block, head, pos), v)
+        return k, v
 
     def _kv_for_cache(self, x: torch.Tensor) -> torch.Tensor:
         """Return the keys or values to write to the cache.
@@ -2952,7 +2979,9 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                         name=layer_name,
                         num_kv_heads=layer.self_attn.num_key_value_heads_per_rank,
                         head_size=layer.self_attn.head_dim,
-                        dtype=layer.self_attn.dtype,
+                        dtype=getattr(
+                            layer.self_attn, "kv_cache_dtype", layer.self_attn.dtype
+                        ),
                         sliding_window_size=None,
                         chunk_size=None,
                     )
@@ -3057,8 +3086,17 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 layer_name = f"layers.{i}.self_attn"
                 if layer_name not in kv_caches:
                     raise KeyError(f"KV cache for layer {layer_name} not initialized")
-                layer.self_attn.k_cache = kv_caches[layer_name][0]
-                layer.self_attn.v_cache = kv_caches[layer_name][1]
+                attn = layer.self_attn
+                attn.k_cache, attn.v_cache = kv_caches[layer_name]
+                attn.kv_cache_dtype = attn.k_cache.dtype
+                if attn.kv_cache_dtype == torch.float8_e4m3fn and attn.k_cache.ndim == 5:
+                    for name in ("k_scale", "v_scale"):
+                        if getattr(attn, name) is None:
+                            setattr(
+                                attn,
+                                name,
+                                attn.k_cache.new_ones((1, 1), dtype=attn.dtype),
+                            )
 
     # ── Weight Loading ────────────────────────────────────────────────────
 

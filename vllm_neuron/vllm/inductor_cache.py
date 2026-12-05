@@ -159,7 +159,10 @@ def _collect_buckets(*configs: Any) -> dict[str, Any]:
     return dict(sorted(buckets.items()))
 
 
-_KERNEL_ENV_PREFIXES = ("VLLM_NEURON_QWEN3_5_",)
+_KERNEL_ENV_PREFIXES = (
+    "VLLM_NEURON_ATTN_",
+    "VLLM_NEURON_QWEN3_5_",
+)
 
 
 def _kernel_env_options() -> dict[str, str]:

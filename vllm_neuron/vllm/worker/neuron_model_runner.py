@@ -1129,7 +1129,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Parse decode_context_length_buckets — opt-in feature that compiles a
         # 2D bucket grid (batch, seq). Default None preserves today's
         # behavior of compiling decode at max_model_len.
-        if "decode_context_length_buckets" in neuron_config_dict:
+        if neuron_config_dict.get("decode_context_length_buckets") is not None:
             self.neuron_config.decode_context_length_buckets = (
                 validate_decode_context_length_buckets(
                     neuron_config_dict["decode_context_length_buckets"],
@@ -1143,20 +1143,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # kv_segment_size_buckets: user-provided or default-generated.
         #
-        # attention_segmented_cte cannot read a non-packed FP8 K cache (see
-        # validate_fp8_segmented_supported), so the two paths are treated
-        # differently on purpose:
-        #
-        #   - explicit buckets -> raise. Asking for segmented prefill with a
-        #     KV layout that cannot be read is unsatisfiable, and the fix
-        #     (fp8_packed_kv=true) is one line. Silently serving full prefill
-        #     instead would mean a config named "segmented prefill" quietly
-        #     measures the non-segmented path -- accuracy and perf numbers
-        #     attributed to the wrong kernel.
-        #   - defaulted buckets -> fall back to full prefill. Nobody asked for
-        #     segmented prefill here, so auto-enabling it into a hard warmup
-        #     failure is our bug, not the user's (this was the #1904
-        #     regression).
+        # Unsupported layouts reject explicit buckets and default to full prefill.
         if user_set_kv_segment_size_buckets:
             self.neuron_config.kv_segment_size_buckets = (
                 validate_kv_segment_size_buckets(
@@ -11710,37 +11697,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         return cache_dtype == torch.float8_e4m3fn
 
     def _is_non_packed_fp8_kv(self) -> bool:
-        """Whether the KV cache is FP8 in a layout segmented prefill cannot read.
+        """Whether non-packed FP8 prevents segmented prefill for this model."""
+        from vllm_neuron.functional.attention.attention_segmented_cte import (
+            unsupported_non_packed_fp8_kv,
+        )
 
-        ``attention_segmented_cte`` can only read an FP8 K cache in the packed
-        (5-D swizzled) layout; a standard 4-D FP8 cache makes its
-        ``load_kv_cache`` assert (see
-        :func:`~vllm_neuron.utils.dtype_utils.validate_fp8_segmented_supported`).
-        Used to decide whether segmented prefill may be defaulted on, so such a
-        config keeps full prefill instead of failing at warmup.
-
-        Resolved from server config only -- ``cache_config.cache_dtype`` and
-        ``neuron_config.fp8_packed_kv`` -- because this runs in ``__init__``,
-        before ``bind_kv_cache`` sets each layer's ``fp8_packed``.
-
-        Only the dtype *string* is inspected, deliberately: this runs well
-        before KV-cache allocation validates ``cache_dtype`` for real, so an
-        unrecognized value must not raise here. Resolving it through
-        ``kv_cache_dtype_str_to_dtype`` would turn a clear downstream error
-        into a confusing one during bucket setup. ``"auto"`` is not FP8 (it
-        follows the model dtype), so it correctly falls through to False.
-
-        Returns:
-            True when the KV cache is FP8 and the packed layout is not enabled.
-
-        Example:
-            >>> # --kv-cache-dtype fp8_e4m3 without fp8_packed_kv
-            >>> runner._is_non_packed_fp8_kv()
-            True
-        """
-        cache_dtype = self.vllm_config.cache_config.cache_dtype
-        kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
-        return kv_is_fp8 and not self.neuron_config.fp8_packed_kv
+        return unsupported_non_packed_fp8_kv(
+            getattr(self.vllm_config, "model_config", None),
+            self.vllm_config.cache_config.cache_dtype,
+            self.neuron_config.fp8_packed_kv,
+        )
 
     @staticmethod
     def _k_cache_alloc_shape(

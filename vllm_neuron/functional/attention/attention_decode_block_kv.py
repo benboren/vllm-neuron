@@ -7,17 +7,19 @@ when the fused decode block (`attention_decode`) does not fit the model, for
 example for head_dim 256 or for an output gate.
 """
 
+import os
+
 import nki
 import nki.isa as nisa
 import nki.language as nl
 import torch
+from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from nkilib.core.attention.attention_tkg import attention_tkg
 from nkilib.core.attention.attention_tkg_utils import AttnTKGConfig
 from nkilib.core.utils.allocator import create_auto_alloc_manager
 from nkilib.core.utils.logging import Logger
 from torch import Tensor
 
-from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
@@ -32,21 +34,33 @@ _S_PRIOR_MULTIPLE = 256
 def _attention_decode_block_kv_kernel(
     q, k_active, v_active, k_cache, v_cache, active_mask, pos_ids, block_table
 ):
-    """Call attention_tkg for one decode token for each row.
+    return _attention_decode_block_kv_impl(
+        q, k_active, v_active, k_cache, v_cache, active_mask, pos_ids, block_table, None
+    )
 
-    q is [d, B * H] (scaled), k_active is [d, B], v_active is [B, 1, 1, d], the
-    caches are [num_blocks, block_len, d], active_mask is [1, B, H, 1] uint8,
-    pos_ids is [B, 1] float32 and block_table is [B, nb] int32 (-1 = skip).
-    The output is [B, H, d, 1].
-    """
-    d, BH = q.shape
-    B = k_active.shape[1]
-    H = BH // B
+
+@nki.jit
+def _attention_decode_block_kv_dynamic_kernel(
+    q, k_active, v_active, k_cache, v_cache, active_mask, pos_ids, block_table, max_context_len
+):
+    return _attention_decode_block_kv_impl(
+        q, k_active, v_active, k_cache, v_cache, active_mask, pos_ids, block_table, max_context_len
+    )
+
+
+def _attention_decode_block_kv_impl(
+    q, k_active, v_active, k_cache, v_cache, active_mask, pos_ids, block_table, max_context_len
+):
+    """Pack [B,H,S] queries and [B,S] keys in 128-partition head tiles."""
+    d, BHS = q.shape
+    B, _, S, _ = v_active.shape
+    BS = B * S
+    H = BHS // BS
     s_prior = block_table.shape[1] * k_cache.shape[1]
     cfg = AttnTKGConfig(
         bs=B,
         q_head=H,
-        s_active=1,
+        s_active=S,
         curr_sprior=s_prior,
         full_sprior=s_prior,
         d_head=d,
@@ -66,17 +80,18 @@ def _attention_decode_block_kv_kernel(
     # 128-row tiles side by side on the free axis.
     d_tile = min(d, _P_MAX)
     n_d = (d + _P_MAX - 1) // _P_MAX
-    q_sb = sbm.alloc_stack((d_tile, n_d * BH), dtype=q.dtype, buffer=nl.sbuf)
-    k_sb = sbm.alloc_stack((d_tile, n_d * B), dtype=k_active.dtype, buffer=nl.sbuf)
+    q_sb = sbm.alloc_stack((d_tile, n_d * BHS), dtype=q.dtype, buffer=nl.sbuf)
+    k_sb = sbm.alloc_stack((d_tile, n_d * BS), dtype=k_active.dtype, buffer=nl.sbuf)
     for i_d in range(n_d):
         nisa.dma_copy(
-            q_sb[:, i_d * BH : (i_d + 1) * BH], q[i_d * d_tile : (i_d + 1) * d_tile, :]
+            q_sb[:, i_d * BHS : (i_d + 1) * BHS],
+            q[i_d * d_tile : (i_d + 1) * d_tile, :],
         )
         nisa.dma_copy(
-            k_sb[:, i_d * B : (i_d + 1) * B],
+            k_sb[:, i_d * BS : (i_d + 1) * BS],
             k_active[i_d * d_tile : (i_d + 1) * d_tile, :],
         )
-    out = nl.ndarray((B, H, d, 1), dtype=q.dtype, buffer=nl.shared_hbm)
+    out = nl.ndarray((B, H, d, S), dtype=q.dtype, buffer=nl.shared_hbm)
     attn_out, _ = attention_tkg(
         q_sb,
         k_sb,
@@ -89,9 +104,37 @@ def _attention_decode_block_kv_kernel(
         sbm,
         rope_pos_ids=pos_ids,
         active_blocks_table=block_table,
+        max_context_len=max_context_len,
     )
     sbm.close_scope()
     return attn_out
+
+
+def _can_use_dynamic_fa(
+    num_blocks_per_batch: int, block_len: int, lnc: int, batch_size: int | None = None
+) -> bool:
+    mode = os.environ.get("VLLM_NEURON_ATTN_TKG_DYNAMIC_FA", "0")
+    if mode in ("0", ""):
+        return False
+    s_prior = num_blocks_per_batch * block_len
+    min_batch = int(os.environ.get("VLLM_NEURON_ATTN_TKG_DYNAMIC_FA_MIN_BATCH", "0"))
+    if mode == "b4":
+        min_batch = max(4, min_batch)
+    if (batch_size or 0) < min_batch and not _dynamic_fa_bucket_override(batch_size, s_prior):
+        return False
+    if s_prior < int(os.environ.get("VLLM_NEURON_ATTN_TKG_DYNAMIC_FA_MIN_CTX", "0")):
+        return False
+    fa_tile_size = 8192
+    fold_s_prior = block_len * _P_MAX
+    return (
+        fold_s_prior > 0
+        and (fold_s_prior & (fold_s_prior - 1)) == 0
+        and fa_tile_size % fold_s_prior == 0
+        and s_prior > lnc * fa_tile_size
+        and s_prior % (lnc * fa_tile_size) == 0
+        and num_blocks_per_batch >= lnc * _P_MAX
+        and num_blocks_per_batch % (lnc * _P_MAX) == 0
+    )
 
 
 def kernel_block_table(
@@ -101,11 +144,16 @@ def kernel_block_table(
 
     The kernel skips an entry of -1. Set -1 for a null entry (0 or less) and for a
     block that starts after the position of the row, so that the kernel reads only
-    blocks with real tokens. Pad the table with -1 to a multiple of 256 tokens.
+    blocks with real tokens. For multi-token decode, also skip a block that
+    starts exactly at the first active position. Pad with -1 to a multiple of
+    256 tokens. For multi-token decode, preserve whole tiles of LNC * _P_MAX
+    blocks. Serving buckets already reserve space for the active overlay, and
+    padding a whole tile can force nkilib to reduce the cache block length.
+    For other widths, reserve overlay space before rounding up.
 
     Args:
         block_table: [B, nb] block IDs. 0 or -1 marks an unused entry.
-        positions: [B] position of the new token of each row.
+        positions: [B] or [B, S] consecutive token positions.
         block_len: Number of tokens in one block.
 
     Returns:
@@ -118,7 +166,15 @@ def kernel_block_table(
     """
     B, nb = block_table.shape
     unit = max(1, _S_PRIOR_MULTIPLE // block_len)
+    S = positions.shape[1] if positions.ndim == 2 else 1
     nb_padded = (nb + unit - 1) // unit * unit
+    if S > 1:
+        full_tile_blocks = get_logical_nc_config() * _P_MAX
+        if nb >= full_tile_blocks and nb % full_tile_blocks == 0:
+            nb_padded = nb
+        else:
+            extra = (S + block_len - 1) // block_len
+            nb_padded = (nb + extra + unit - 1) // unit * unit
     table = block_table
     if nb_padded > nb:
         pad = torch.full(
@@ -126,7 +182,11 @@ def kernel_block_table(
         )
         table = torch.cat([block_table, pad], dim=1)
     blk = torch.arange(nb_padded, device=block_table.device).unsqueeze(0)
-    dead = (table <= 0) | (blk * block_len > positions.reshape(B, 1))
+    prior = positions.reshape(B, -1)[:, :1]
+    if positions.ndim == 2 and positions.shape[1] > 1:
+        dead = (table <= 0) | (blk * block_len >= prior)
+    else:
+        dead = (table <= 0) | (blk * block_len > prior)
     return torch.where(dead, torch.full_like(table, -1), table).to(torch.int32)
 
 
@@ -144,6 +204,8 @@ def can_use_attention_decode_block_kv(q: Tensor, k_cache: Tensor) -> bool:
         >>> can_use_attention_decode_block_kv(torch.randn(6, 6, 256), torch.randn(9, 1, 64, 256))
         False
     """
+    if q.ndim not in (3, 4) or (q.ndim == 4 and not 1 <= q.shape[2] <= 9):
+        return False
     if not can_run_kernel(q):
         return False
     d = q.shape[-1]
@@ -151,7 +213,10 @@ def can_use_attention_decode_block_kv(q: Tensor, k_cache: Tensor) -> bool:
         return False
     if k_cache.dim() == 4 and k_cache.shape[1] != 1:
         return False
-    return q.dtype == torch.bfloat16 and k_cache.dtype == torch.bfloat16
+    return q.dtype == torch.bfloat16 and k_cache.dtype in (
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    )
 
 
 def _attention_decode_block_kv_torch(
@@ -164,26 +229,59 @@ def _attention_decode_block_kv_torch(
     positions: Tensor,
     softmax_scale: float,
 ) -> Tensor:
-    B, H, d = q.shape
+    B, H, d = q.shape[0], q.shape[1], q.shape[-1]
+    S = q.shape[2] if q.ndim == 4 else 1
     block_len = k_cache.shape[-2]
     ids = table.clamp_min(0).long()
     nb = ids.shape[1]
-    k = k_cache.reshape(-1, block_len, d)[ids].reshape(B, nb * block_len, d).float()
-    v = v_cache.reshape(-1, block_len, d)[ids].reshape(B, nb * block_len, d).float()
+
+    def gather(cache):
+        pages = cache.reshape(-1, block_len, d)
+        if pages.dtype == torch.float8_e4m3fn:
+            # CPU advanced indexing supports bytes. Convert only selected pages.
+            selected = pages.view(torch.uint8)[ids].view(pages.dtype)
+        else:
+            selected = pages[ids]
+        return selected.reshape(B, nb * block_len, d).float()
+
+    k = gather(k_cache)
+    v = gather(v_cache)
     valid = (table.long() >= 0).repeat_interleave(block_len, dim=1)
-    valid &= torch.arange(nb * block_len, device=q.device).unsqueeze(
-        0
-    ) < positions.reshape(B, 1)
+    valid &= (
+        torch.arange(nb * block_len, device=q.device).unsqueeze(0)
+        < positions.reshape(B, S)[:, :1]
+    )
     # A masked slot can hold any value. Zero it, so that 0 * NaN cannot occur.
     k = torch.where(valid.unsqueeze(-1), k, torch.zeros_like(k))
     v = torch.where(valid.unsqueeze(-1), v, torch.zeros_like(v))
-    qs = q.float() * softmax_scale
-    scores = torch.einsum("bhd,bsd->bhs", qs, k)
-    scores = scores.masked_fill(~valid.unsqueeze(1), float("-inf"))
-    active = (qs * k_active.float().unsqueeze(1)).sum(-1, keepdim=True)
+    if q.ndim == 3:
+        qs = q.float() * softmax_scale
+        scores = torch.einsum("bhd,bsd->bhs", qs, k)
+        scores = scores.masked_fill(~valid.unsqueeze(1), float("-inf"))
+        active = (qs * k_active.reshape(B, 1, d).float()).sum(-1, keepdim=True)
+        weights = torch.softmax(torch.cat([scores, active], dim=-1), dim=-1)
+        values = torch.cat([v, v_active.reshape(B, 1, d).float()], dim=1)
+        return (
+            torch.einsum("bhs,bsd->bhd", weights, values).to(q.dtype).reshape(B, H * d)
+        )
+
+    qs = q.reshape(B, H * S, d).float() * softmax_scale
+    scores = torch.bmm(qs, k.transpose(1, 2)).reshape(B, H, S, -1)
+    scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+    active = torch.bmm(qs, k_active.reshape(B, S, d).float().transpose(1, 2)).reshape(
+        B, H, S, S
+    )
+    causal = torch.ones(S, S, dtype=torch.bool, device=q.device).tril()
+    active = active.masked_fill(~causal, float("-inf"))
     weights = torch.softmax(torch.cat([scores, active], dim=-1), dim=-1)
-    values = torch.cat([v, v_active.float().unsqueeze(1)], dim=1)
-    return torch.einsum("bhs,bsd->bhd", weights, values).to(q.dtype).reshape(B, H * d)
+    values = torch.cat([v, v_active.reshape(B, S, d).float()], dim=1)
+    out = (
+        torch.bmm(weights.reshape(B, H * S, -1), values)
+        .reshape(B, H, S, d)
+        .transpose(1, 2)
+        .to(q.dtype)
+    )
+    return out.reshape(B, S, H * d)
 
 
 def attention_decode_block_kv(
@@ -195,16 +293,22 @@ def attention_decode_block_kv(
     block_table: Tensor,
     positions: Tensor,
     softmax_scale: float,
+    allow_dynamic_fa: bool = True,
+    *,
+    _policy_batch_size: int | None = None,
 ) -> Tensor:
-    """Do decode attention for one token in each row over a block KV cache.
+    """Do causal decode attention over a block KV cache.
 
-    Each row attends to the cached tokens at positions 0 to positions[b] - 1 and
-    to its new token (k_active, v_active). The cache can already hold the new
-    token at positions[b], because the op uses k_active for that position.
+    Each query attends to cached positions before the first active token and
+    the active sequence through that query. Cache entries for the active
+    sequence can therefore contain stale values from a previous verify step.
 
     There is one KV head, which all H query heads use. The nkilib attention_tkg
     kernel runs when `can_use_attention_decode_block_kv` is True. Otherwise a
     torch implementation runs.
+
+    Non-packed E4M3 KV uses unit dequantization scale. Pass active K and V in
+    the same dtype and units as their caches, with BF16 queries.
 
     Every value in the caches must be finite when the kernel runs. The kernel
     can read a cached value with an attention weight of 0, also from a block
@@ -212,17 +316,17 @@ def attention_decode_block_kv(
     implementation sets the masked values to 0.
 
     Args:
-        q: [B, H, d] query, not scaled.
-        k_active: [B, d] key of the new token.
-        v_active: [B, d] value of the new token.
+        q: [B, H, d] or [B, H, S, d] unscaled queries, 1 <= S <= 9.
+        k_active: [B, S, d] keys, or [B, d] for one token.
+        v_active: Same layout as k_active.
         k_cache: [num_blocks, block_len, d] or [num_blocks, 1, block_len, d].
         v_cache: Same shape as k_cache.
         block_table: [B, nb] block IDs. 0 or -1 marks an unused entry.
-        positions: [B] position of the new token of each row.
+        positions: [B] or [B, S] consecutive token positions.
         softmax_scale: Scale of q @ k^T, for example head_dim ** -0.5.
 
     Returns:
-        [B, H * d] attention output, in the dtype of q.
+        [B, H * d] for rank-three queries, otherwise [B, S, H * d].
 
     Example:
         >>> B, H, d, L = 2, 4, 128, 64
@@ -233,22 +337,90 @@ def attention_decode_block_kv(
         >>> out.shape
         torch.Size([2, 512])
     """
-    B, H, d = q.shape
+    B, H, d = q.shape[0], q.shape[1], q.shape[-1]
+    S = q.shape[2] if q.ndim == 4 else 1
+    if q.ndim not in (3, 4) or not 1 <= S <= 9:
+        raise ValueError("Expected [B,H,d] or [B,H,S,d] queries with 1 <= S <= 9")
     block_len = k_cache.shape[-2]
     table = kernel_block_table(block_table, positions, block_len)
-    if not can_use_attention_decode_block_kv(q, k_cache):
+    matching_kv = k_active.dtype == v_active.dtype == k_cache.dtype == v_cache.dtype
+    if not matching_kv or not can_use_attention_decode_block_kv(q, k_cache):
         return _attention_decode_block_kv_torch(
             q, k_active, v_active, k_cache, v_cache, table, positions, softmax_scale
         )
     num_blocks = k_cache.shape[0]
-    out = wrap_nki(_attention_decode_block_kv_kernel)[get_logical_nc_config()](
-        (q * softmax_scale).permute(2, 0, 1).reshape(d, B * H).contiguous(),
-        k_active.t().contiguous(),
-        v_active.reshape(B, 1, 1, d).contiguous(),
+    if S == 1:
+        active_mask = torch.ones(1, B, H, 1, dtype=torch.uint8, device=q.device)
+    else:
+        # nkilib indexes [active key, batch, query head, active query].
+        triangle = torch.ones(S, S, dtype=torch.uint8, device=q.device).triu()
+        active_mask = triangle[:, None, None, :].expand(S, B, H, S).contiguous()
+    args = (
+        (q * softmax_scale)
+        .reshape(B, H, S, d)
+        .permute(3, 0, 1, 2)
+        .reshape(d, B * H * S)
+        .contiguous(),
+        k_active.reshape(B * S, d).t().contiguous(),
+        v_active.reshape(B, 1, S, d).contiguous(),
         k_cache.reshape(num_blocks, block_len, d),
         v_cache.reshape(num_blocks, block_len, d),
-        torch.ones(1, B, H, 1, dtype=torch.uint8, device=q.device),
-        positions.to(torch.float32).reshape(B, 1),
+        active_mask,
+        positions.to(torch.float32).reshape(B, S),
         table,
     )
-    return out.reshape(B, H * d)
+    lnc = get_logical_nc_config()
+    # Apply the threshold to the original batch when S=1 dispatch splits it.
+    policy_batch = B if _policy_batch_size is None else _policy_batch_size
+    use_dynamic_fa = allow_dynamic_fa and _can_use_dynamic_fa(
+        table.shape[1], block_len, lnc, policy_batch
+    )
+    if S == 1 and B > 2 and d > _P_MAX and use_dynamic_fa:
+        # nkilib's d_head > 128 PE-transpose dynamic FA path allocates one 4 MB
+        # k_loaded buffer per batch row; chunking B > 2 into <=2-row slices
+        # avoids SBUF spills inside nl.fori_loop (NCC_IGCA103) and lets each
+        # slice exit early at its own active context length.
+        return torch.cat(
+            [
+                attention_decode_block_kv(
+                    q[i : i + 2],
+                    k_active[i : i + 2],
+                    v_active[i : i + 2],
+                    k_cache,
+                    v_cache,
+                    block_table[i : i + 2],
+                    positions[i : i + 2],
+                    softmax_scale,
+                    allow_dynamic_fa=allow_dynamic_fa,
+                    _policy_batch_size=B,
+                )
+                for i in range(0, B, 2)
+            ],
+            dim=0,
+        )
+    if use_dynamic_fa:
+        s_prior = table.shape[1] * block_len
+        # Leave room for the active overlay and nkilib's integer LNC2 split.
+        max_ctx = (
+            (positions.reshape(-1).amax().clamp_min(0) + S + 2)
+            .clamp(2, s_prior)
+            .to(torch.int32)
+            .reshape(1)
+        )
+        out = wrap_nki(_attention_decode_block_kv_dynamic_kernel)[lnc](*args, max_ctx)
+    else:
+        out = wrap_nki(_attention_decode_block_kv_kernel)[lnc](*args)
+    return (
+        out.reshape(B, H * d)
+        if q.ndim == 3
+        else out.permute(0, 3, 1, 2).reshape(B, S, H * d)
+    )
+
+
+def _dynamic_fa_bucket_override(batch_size: int | None, context: int) -> bool:
+    """Let the B=2, 64K-context bucket use Dynamic FA despite the batch threshold."""
+    return (
+        batch_size == 2
+        and context == 65536
+        and os.environ.get("VLLM_NEURON_ATTN_TKG_DYNAMIC_FA_B2_64K") == "1"
+    )

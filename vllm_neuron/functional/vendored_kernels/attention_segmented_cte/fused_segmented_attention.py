@@ -263,6 +263,7 @@ def _make_ac_atp(
     num_sections,
     use_cp=False,
     global_cp_deg=None,
+    pipeline_tile=2048,
 ):
     """Create AttnConfig + AttnTileParams."""
     ac = AttnConfig(
@@ -289,7 +290,7 @@ def _make_ac_atp(
         mm_out_dtype=nl.float32,
         is_sequence_packed=False,
     )
-    atp = _compute_tile_parameters(ac, is_seqlen_sharded=False)
+    atp = _compute_tile_parameters(ac, is_seqlen_sharded=False, pipeline_tile=pipeline_tile)
     atp.num_sections = num_sections
     return ac, atp
 
@@ -1150,6 +1151,7 @@ def fused_segmented_attention_impl_multihead(
     v_scale_sb=None,
     tp_out: bool = False,
     bs_offset: int = 0,
+    pipeline_tile: int = 2048,
 ):
     """Segmented attention with the head loop nested inside the dynamic loops.
 
@@ -1199,6 +1201,7 @@ def fused_segmented_attention_impl_multihead(
         total_sections,
         use_cp=is_kvp,
         global_cp_deg=1 if is_kvp else None,
+        pipeline_tile=pipeline_tile,
     )
     sb_p = atp_p.sb_p
     n_grps = atp_p.num_grps
@@ -1507,6 +1510,7 @@ def fused_segmented_attention_impl_multihead(
         tp_q,
         False,
         total_sections,
+        pipeline_tile=pipeline_tile,
     )
     sp_active = SectionParams(
         section_idx=0,

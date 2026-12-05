@@ -831,15 +831,15 @@ class NeuronModelRunnerV2:
         else:
             decode_buckets = get_default_num_seqs_buckets(self.max_num_reqs)
 
-        # Non-packed FP8 KV splits the two paths on purpose, matching V1:
-        # an explicit request raises (unsatisfiable, and the fix is one line),
-        # while a defaulted one falls back to full prefill -- auto-enabling
-        # segmented prefill into a hard warmup failure is our bug, not the
-        # user's. That auto-routing was the #1904 regression.
+        from vllm_neuron.functional.attention.attention_segmented_cte import (
+            unsupported_non_packed_fp8_kv,
+        )
+
         cache_dtype = getattr(self.vllm_config.cache_config, "cache_dtype", None)
-        kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
-        non_packed_fp8_kv = kv_is_fp8 and not neuron_cfg_dict.get(
-            "fp8_packed_kv", False
+        non_packed_fp8_kv = unsupported_non_packed_fp8_kv(
+            getattr(self.vllm_config, "model_config", None),
+            cache_dtype,
+            neuron_cfg_dict.get("fp8_packed_kv", False),
         )
 
         if user_set_segment_buckets:

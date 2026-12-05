@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_ALLOW_V2_WIDE_EP: bool = False
     VLLM_NEURON_BARRIER_TIMEOUT: int = 3600
     VLLM_NEURON_DISABLE_PARALLEL_TRACE: bool = False
+    VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL: bool = False
+    VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192: bool = False
     # Select a guard filter for torch.compile. See
     # get_precompile_guard_filter_fn(). "" keeps every guard.
     VLLM_NEURON_PRECOMPILE_GUARD_FILTER: str = ""
@@ -334,6 +336,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # graph extraction sequentially in the parent process.
     "VLLM_NEURON_DISABLE_PARALLEL_TRACE": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_DISABLE_PARALLEL_TRACE")) or False
+    ),
+    "VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL": lambda: bool(
+        maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL"))
+    ),
+    "VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192": lambda: bool(
+        maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192"))
     ),
     # Minimum KV budget (GiB) guardrail
     "VLLM_NEURON_MIN_KV_BUDGET_GIB": lambda: (
