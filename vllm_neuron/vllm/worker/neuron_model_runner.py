@@ -2177,7 +2177,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         from libtorch_neuronx_lite.compile.platform import get_platform_target
 
         has_fp8 = self.vllm_config.cache_config.cache_dtype in ("fp8", "fp8_e4m3")
-        if not has_fp8 and self.vllm_config.model_config.quantization in ("modelopt",):
+        if not has_fp8 and self.vllm_config.model_config.quantization in (
+            "modelopt",
+            "fp8",
+        ):
             has_fp8 = True
         if not has_fp8:
             has_fp8 = getattr(self.neuron_config, "quantization", None) == "fp8"

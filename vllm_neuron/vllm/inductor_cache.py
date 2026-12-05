@@ -159,6 +159,18 @@ def _collect_buckets(*configs: Any) -> dict[str, Any]:
     return dict(sorted(buckets.items()))
 
 
+_KERNEL_ENV_PREFIXES = ("VLLM_NEURON_QWEN3_5_",)
+
+
+def _kernel_env_options() -> dict[str, str]:
+    """Return kernel/graph-affecting VLLM_NEURON_* env vars for fingerprinting."""
+    return {
+        k: os.environ[k]
+        for k in sorted(os.environ)
+        if k.startswith(_KERNEL_ENV_PREFIXES)
+    }
+
+
 def _compiler_options(vllm_config: "VllmConfig") -> dict[str, Any]:
     """Return the torch.compile and neuronx-cc options that affect cache reuse.
 
@@ -174,6 +186,7 @@ def _compiler_options(vllm_config: "VllmConfig") -> dict[str, Any]:
         "guard_filter": envs.VLLM_NEURON_PRECOMPILE_GUARD_FILTER,
         "fullgraph": not envs.VLLM_NEURON_DEBUG_MODE,
         "logical_nc_config": get_logical_nc_config(),
+        "kernel_env": _kernel_env_options(),
     }
 
 

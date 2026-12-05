@@ -472,6 +472,23 @@ class Qwen3_5FullAttention(nn.Module):
                 hidden_states, positions, position_embeddings, attn_metadata
             )
 
+    def _project_inputs(self, hidden_states):
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+            bias=None,
+        ).squeeze(0)
+
+        return qkv, hidden_states
+
+    def _project_gate(self, gate_input):
+        return torch.matmul(gate_input, self.gate_proj_weight)
+
+    def _project_output(self, output, is_prefill):
+        if is_prefill:
+            return NF.o_proj(output.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
+        return torch.matmul(output, self.o_proj_weight)
+
     def forward_prefill(
         self,
         hidden_states: torch.Tensor,
@@ -486,11 +503,7 @@ class Qwen3_5FullAttention(nn.Module):
         tokens, hidden = hidden_states.shape
 
         # QKV projection
-        qkv = NF.qkv_proj(
-            hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
-        ).squeeze(0)
+        qkv, gate_input = self._project_inputs(hidden_states)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
 
@@ -586,8 +599,7 @@ class Qwen3_5FullAttention(nn.Module):
         # <-- MODEL-SPECIFIC: Output gate (sigmoid applied to gate projection of input)
         # attn_output from flash_attention with tp_out=True is [heads, head_dim, seq]
         if self.has_output_gate:
-            gate = torch.matmul(hidden_states, self.gate_proj_weight)
-            gate = torch.sigmoid(gate)
+            gate = torch.sigmoid(self._project_gate(gate_input))
             # gate is [seq, heads_per_rank * head_dim], reshape to [heads, head_dim, seq]
             num_heads = attn_output.shape[0]
             head_dim = attn_output.shape[1]
@@ -595,9 +607,7 @@ class Qwen3_5FullAttention(nn.Module):
             attn_output = attn_output * gate
 
         # Output projection
-        attn_output = attn_output.unsqueeze(0)
-        attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)
-        attn_output = attn_output.squeeze(0)
+        attn_output = self._project_output(attn_output, True)
 
         # >>> PARALLELISM: Reduce-scatter to SP layout <<<
         if self.world_size > 1:
@@ -630,11 +640,7 @@ class Qwen3_5FullAttention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
 
         # QKV projection
-        qkv = NF.qkv_proj(
-            hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
-        ).squeeze(0)
+        qkv, gate_input = self._project_inputs(hidden_states)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
 
@@ -699,7 +705,7 @@ class Qwen3_5FullAttention(nn.Module):
                     positions.reshape(B),
                     self.scaling,
                 )
-                return self._decode_output(hidden_states, attn_output)
+                return self._decode_output(gate_input, attn_output)
 
         # Manual attention (no fused megakernel due to head_dim=256)
         # Gather KV from paged cache for this sequence
@@ -764,20 +770,17 @@ class Qwen3_5FullAttention(nn.Module):
         # Reshape to [tokens, Nh*Dh]. A decode step takes the reshape path,
         # because it has one token. See _swap_adjacent_dims.
         attn_output = _swap_adjacent_dims(attn_output).reshape(tokens, -1)
-        return self._decode_output(hidden_states, attn_output)
+        return self._decode_output(gate_input, attn_output)
 
-    def _decode_output(
-        self, hidden_states: torch.Tensor, attn_output: torch.Tensor
-    ) -> torch.Tensor:
+    def _decode_output(self, gate_input, attn_output: torch.Tensor) -> torch.Tensor:
         """Apply the output gate, o_proj and the TP all-reduce to a [tokens, Nh*Dh] output."""
         # <-- MODEL-SPECIFIC: Output gate
         if self.has_output_gate:
-            gate = torch.matmul(hidden_states, self.gate_proj_weight)
-            gate = torch.sigmoid(gate)
+            gate = torch.sigmoid(self._project_gate(gate_input))
             attn_output = attn_output * gate
 
         # Output projection
-        attn_output = torch.matmul(attn_output, self.o_proj_weight)
+        attn_output = self._project_output(attn_output, False)
 
         # >>> PARALLELISM: TP all-reduce <<<
         if self.world_size > 1:
@@ -1978,6 +1981,15 @@ class Qwen3_5DeltaNet(nn.Module):
         new_state = final_state_flat.reshape(B, Hv, k_dim, v_dim)
         return output, new_state
 
+    def _project_inputs(self, hidden_states):
+        return (
+            torch.matmul(hidden_states, self.qkv_proj_weight),
+            torch.matmul(hidden_states, self.z_proj_weight),
+        )
+
+    def _project_output(self, output):
+        return torch.matmul(output, self.o_proj_weight)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2030,10 +2042,7 @@ class Qwen3_5DeltaNet(nn.Module):
             slot_idx = batch_slot_indices
 
         # ── Projections ──
-        # QKV: [tokens, hidden] @ [hidden, qkv_per_rank] → [tokens, qkv_per_rank]
-        qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
-        # Z (output gate): [tokens, hidden] @ [hidden, z_per_rank] → [tokens, z_per_rank]
-        z = torch.matmul(hidden_states, self.z_proj_weight)
+        qkv, z = self._project_inputs(hidden_states)
         # A, B (decay/beta projections): [tokens, hidden] @ [hidden, num_v_heads_per_rank]
         a = torch.matmul(hidden_states, self.a_proj_weight)
         b = torch.matmul(hidden_states, self.b_proj_weight)
@@ -2386,7 +2395,7 @@ class Qwen3_5DeltaNet(nn.Module):
 
         # Flatten heads and project: [tokens, v_per_rank] @ [v_per_rank, hidden]
         output = output.reshape(tokens, -1)
-        output = torch.matmul(output, self.o_proj_weight)
+        output = self._project_output(output)
 
         # >>> PARALLELISM <<<
         if is_prefill:
@@ -2459,16 +2468,19 @@ class Qwen3_5MLP(nn.Module):
         set_weight_loader(self.up_proj_weight, gate_up_loader)
         set_weight_loader(self.down_proj_weight, down_loader)
 
-    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
-        if is_prefill and self.world_size > 1:
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-
-        output = NF.mlp(
+    def _project(self, hidden_states, is_prefill):
+        return NF.mlp(
             hidden_states,
             self.gate_proj_weight,
             self.up_proj_weight,
             self.down_proj_weight,
         )
+
+    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+        if is_prefill and self.world_size > 1:
+            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+
+        output = self._project(hidden_states, is_prefill)
 
         if self.world_size > 1:
             if is_prefill:
@@ -2488,6 +2500,10 @@ class Qwen3_5MLP(nn.Module):
 class Qwen3_5DecoderLayer(nn.Module):
     """Single decoder layer — dispatches to full attention or DeltaNet."""
 
+    full_attention_cls = Qwen3_5FullAttention
+    delta_net_cls = Qwen3_5DeltaNet
+    mlp_cls = Qwen3_5MLP
+
     def __init__(self, config: Qwen3_5Config, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
@@ -2501,11 +2517,11 @@ class Qwen3_5DecoderLayer(nn.Module):
         )
 
         if self.is_full_attention:
-            self.self_attn = Qwen3_5FullAttention(config, layer_idx=layer_idx)
+            self.self_attn = self.full_attention_cls(config, layer_idx=layer_idx)
         else:
-            self.self_attn = Qwen3_5DeltaNet(config, layer_idx=layer_idx)
+            self.self_attn = self.delta_net_cls(config, layer_idx=layer_idx)
 
-        self.mlp = Qwen3_5MLP(config)
+        self.mlp = self.mlp_cls(config)
 
     def forward(
         self,
@@ -2558,6 +2574,8 @@ class Qwen3_5DecoderLayer(nn.Module):
 class Qwen3_5Model(nn.Module):
     """Qwen3.5 transformer backbone (hybrid layers)."""
 
+    layer_cls = Qwen3_5DecoderLayer
+
     def __init__(self, config: Qwen3_5Config):
         super().__init__()
         self.config = config
@@ -2575,7 +2593,7 @@ class Qwen3_5Model(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                Qwen3_5DecoderLayer(config, layer_idx)
+                self.layer_cls(config, layer_idx)
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
@@ -2682,10 +2700,12 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
     # (NeuronWorker._get_kv_cap_fraction). 0.30 runs out of device memory at TP=4.
     default_kv_cap_fraction = 0.23
 
+    model_cls = Qwen3_5Model
+
     def __init__(self, config: Qwen3_5Config):
         super().__init__()
         self.config = config
-        self.model = Qwen3_5Model(config)
+        self.model = self.model_cls(config)
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -3042,72 +3062,7 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
 
     # ── Weight Loading ────────────────────────────────────────────────────
 
-    def load_weights(
-        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
-    ) -> None:
-        """Load weights from a Qwen3.5-family (Qwen3.6/3.8-27B) HF checkpoint.
-
-        The HF checkpoint uses model.language_model.* prefix for text weights.
-        Full attention q_proj is doubled (query+gate interleaved per head) and
-        must be split at load time.
-
-        DeltaNet layers use 'linear_attn' submodule (not 'self_attn').
-        """
-        tp_rank = self.rank
-        tp_size = self.world_size
-
-        checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
-        # Detect prefix from the safetensors index when there is one (a sharded checkpoint,
-        # which is what the 27B release ships).
-        import glob as _glob
-        import json as _json
-
-        _index_path = os.path.join(checkpoint_path, "model.safetensors.index.json")
-        _names: list[str] = []
-        if os.path.exists(_index_path):
-            with open(_index_path) as _f:
-                _names = list(_json.load(_f).get("weight_map", {}))
-        else:
-            # No index: an unsharded checkpoint. The previous fallback read
-            # `checkpoint._tensor_name_to_file`, which SafetensorsCheckpoint fills in LAZILY
-            # during pipelined loading and is therefore still empty here -- so the prefix
-            # silently resolved to "model" and loading died on the first mapped tensor with
-            # `KeyError: model.layers.<N>.self_attn.q_proj.weight`. Read the file headers
-            # instead; safe_open parses only the header, so this costs no tensor I/O.
-            from safetensors import safe_open as _safe_open
-
-            for _f in sorted(
-                _glob.glob(os.path.join(checkpoint_path, "*.safetensors"))
-            ):
-                try:
-                    with _safe_open(_f, framework="pt") as _h:
-                        _names.extend(_h.keys())
-                except Exception as _e:  # noqa: BLE001 - a bad shard must not mask the real error
-                    logger.warning(
-                        "could not read %s while detecting the weight prefix: %s",
-                        _f,
-                        _e,
-                    )
-        has_language_model = any("language_model" in k for k in _names)
-        if not _names:
-            # Nothing to detect from. Say so rather than defaulting silently: picking the wrong
-            # prefix fails much later, as a missing-key error on an unrelated-looking tensor.
-            logger.warning(
-                "no weight names found in %s (no index and no readable *.safetensors); "
-                "assuming the flat 'model.*' layout, which will fail on a "
-                "'model.language_model.*' checkpoint",
-                checkpoint_path,
-            )
-        if has_language_model:
-            hf_prefix = "model.language_model"
-        else:
-            hf_prefix = "model"
-        logger.info(
-            "qwen3_5 weight prefix resolved to %r from %d weight name(s)",
-            hf_prefix,
-            len(_names),
-        )
-
+    def _checkpoint_mappings(self, hf_prefix):
         mappings = {}
 
         # Embedding and final norm
@@ -3178,6 +3133,76 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 mappings[f"{prefix}.self_attn.o_proj_weight"] = (
                     f"{hf_la}.out_proj.weight"
                 )
+
+        return mappings
+
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
+    ) -> None:
+        """Load weights from a Qwen3.5-family (Qwen3.6/3.8-27B) HF checkpoint.
+
+        The HF checkpoint uses model.language_model.* prefix for text weights.
+        Full attention q_proj is doubled (query+gate interleaved per head) and
+        must be split at load time.
+
+        DeltaNet layers use 'linear_attn' submodule (not 'self_attn').
+        """
+        tp_rank = self.rank
+        tp_size = self.world_size
+
+        checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
+        # Detect prefix from the safetensors index when there is one (a sharded checkpoint,
+        # which is what the 27B release ships).
+        import glob as _glob
+        import json as _json
+
+        _index_path = os.path.join(checkpoint_path, "model.safetensors.index.json")
+        _names: list[str] = []
+        if os.path.exists(_index_path):
+            with open(_index_path) as _f:
+                _names = list(_json.load(_f).get("weight_map", {}))
+        else:
+            # No index: an unsharded checkpoint. The previous fallback read
+            # `checkpoint._tensor_name_to_file`, which SafetensorsCheckpoint fills in LAZILY
+            # during pipelined loading and is therefore still empty here -- so the prefix
+            # silently resolved to "model" and loading died on the first mapped tensor with
+            # `KeyError: model.layers.<N>.self_attn.q_proj.weight`. Read the file headers
+            # instead; safe_open parses only the header, so this costs no tensor I/O.
+            from safetensors import safe_open as _safe_open
+
+            for _f in sorted(
+                _glob.glob(os.path.join(checkpoint_path, "*.safetensors"))
+            ):
+                try:
+                    with _safe_open(_f, framework="pt") as _h:
+                        _names.extend(_h.keys())
+                except Exception as _e:  # noqa: BLE001 - a bad shard must not mask the real error
+                    logger.warning(
+                        "could not read %s while detecting the weight prefix: %s",
+                        _f,
+                        _e,
+                    )
+        has_language_model = any("language_model" in k for k in _names)
+        if not _names:
+            # Nothing to detect from. Say so rather than defaulting silently: picking the wrong
+            # prefix fails much later, as a missing-key error on an unrelated-looking tensor.
+            logger.warning(
+                "no weight names found in %s (no index and no readable *.safetensors); "
+                "assuming the flat 'model.*' layout, which will fail on a "
+                "'model.language_model.*' checkpoint",
+                checkpoint_path,
+            )
+        if has_language_model:
+            hf_prefix = "model.language_model"
+        else:
+            hf_prefix = "model"
+        logger.info(
+            "qwen3_5 weight prefix resolved to %r from %d weight name(s)",
+            hf_prefix,
+            len(_names),
+        )
+
+        mappings = self._checkpoint_mappings(hf_prefix)
 
         load_device = torch.device("cpu")
         rank_sharded = checkpoint.load_sharded_pipelined(
@@ -3332,6 +3357,9 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
 
         self.load_state_dict(rank_sharded, strict=False, assign=True)
 
+        self._materialize_runtime_state()
+
+    def _materialize_runtime_state(self):
         # Materialize any remaining meta tensors (e.g. recurrent_state,
         # conv_state) that are runtime buffers not loaded from checkpoint.
         for name, param in self.named_parameters():
