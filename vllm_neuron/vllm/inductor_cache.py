@@ -167,6 +167,14 @@ _KERNEL_ENV_PREFIXES = (
     "VLLM_NEURON_QWEN3_5_",
     "VLLM_NEURON_BACKEND_",
 )
+_HOST_ONLY_BACKEND_ENVS = frozenset(
+    {
+        "VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_STEP",
+        "VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_RETIRE_PARENT",
+        "VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ALIGN",
+        "VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_TAIL_MARGIN",
+    }
+)
 
 
 def _kernel_env_options() -> dict[str, str]:
@@ -175,6 +183,11 @@ def _kernel_env_options() -> dict[str, str]:
         k: os.environ[k]
         for k in sorted(os.environ)
         if k.startswith(_KERNEL_ENV_PREFIXES)
+        and k not in _HOST_ONLY_BACKEND_ENVS
+        and (
+            k != "VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT"
+            or envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT
+        )
     }
 
 

@@ -1125,7 +1125,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self._deltanet_state_slots is not None
             and self.neuron_config.deltanet_snapshot_rows >= 2
         )
-        self._deltanet_snapshot_ops: dict[str, tuple[int, int]] = {}
+        self._decode_snapshot_copy = None
+        self._deltanet_snapshot_ops: dict[str, tuple[int, ...]] = {}
 
         # Parse decode_context_length_buckets — opt-in feature that compiles a
         # 2D bucket grid (batch, seq). Default None preserves today's
@@ -6223,8 +6224,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
         # Snapshot rows [restore, save] = [0, 0]: no restore, save to the scratch row.
         if getattr(self, "_deltanet_snapshot_rows_enabled", False):
-            warmup_kwargs["deltanet_snapshot_rows"] = torch.zeros(
-                2, dtype=torch.long, device=device
+            warmup_kwargs["deltanet_snapshot_rows"] = (
+                torch.tensor([0, 0, 128], dtype=torch.int32, device=device)
+                if envs.VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT
+                else torch.zeros(2, dtype=torch.long, device=device)
             )
         if rotary_position_ids is not None:
             warmup_kwargs["rotary_position_ids"] = rotary_position_ids
@@ -6896,6 +6899,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             raise RuntimeError(
                 "KV cache not initialized. Call initialize_kv_cache() first."
             )
+        if (
+            getattr(self, "_deltanet_snapshot_rows_enabled", False)
+            and envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT
+            and self._decode_snapshot_copy is None
+        ):
+            self._initialize_decode_snapshot_copy()
+            self._copy_decode_snapshot(0, 0, 0)
         logger.info("Warming up decode for batch size: %d", batch_size)
         spec_decode_enabled = (
             self.drafter is not None and self.speculative_config is not None
@@ -7834,6 +7844,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # snapshot rows that this step's prefill restores and saves. Kept out of
         # _update_states, which stays a verbatim copy of upstream.
         self._update_deltanet_state_rows(scheduler_output)
+        self._decode_snapshot_ops = getattr(
+            scheduler_output, "decode_snapshot_ops", None
+        )
         self._deltanet_snapshot_ops = (
             getattr(scheduler_output, "deltanet_snapshot_ops", None) or {}
         )
@@ -8561,6 +8574,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 scheduler_output,
             )
 
+        ops = getattr(scheduler_output, "decode_snapshot_ops", None)
+        if ops:
+            output.decode_snapshot_starts = self._capture_decode_snapshots(
+                ops, output.sampled_token_ids
+            )
+            if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+                from vllm_neuron.parallel.neuron_parallel_state import tp_barrier
+
+                tp_barrier()
         logger.debug("=== Completed NeuronModelRunner.execute_model ===")
 
         if not self.use_async_scheduling:
@@ -9691,22 +9713,80 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
         return torch.tensor(slots, dtype=torch.long, device=self.device)
 
+    def _initialize_decode_snapshot_copy(self):
+        copy = self.model.save_decode_deltanet_snapshot
+        if not envs.VLLM_NEURON_CPU_MODE:
+            # Restoring this helper's Dynamo guards can rebuild a meta tensor
+            # with a missing dtype. Use the native NEFF cache for the copy.
+            no_package = torch._dynamo.config.patch(caching_precompile=False)
+            with no_package:
+                copy = torch.compile(
+                    copy,
+                    backend=envs.get_compile_backend_name(),
+                    options=dict(self.compile_options),
+                    dynamic=False,
+                    fullgraph=True,
+                )
+            # Dynamo traces lazily when the compiled callable runs.
+            copy = no_package(copy)
+        self._decode_snapshot_copy = copy
+
+    def _copy_decode_snapshot(self, slot, column, row):
+        if self._decode_snapshot_copy is None:
+            self._initialize_decode_snapshot_copy()
+        indices = [
+            torch.tensor([idx], dtype=torch.long, device=self.device)
+            for idx in (slot, column, row)
+        ]
+        self._decode_snapshot_copy(*indices)[0].cpu()
+
+    def _decode_snapshot_positions(self, kwargs):
+        # Use the same positions and previous sampler future that went into
+        # the target graph, including its batch reorder and dummy rows.
+        slots = kwargs["batch_slot_indices"]
+        first = kwargs["positions"].cpu().reshape(slots.numel(), -1)[:, 0]
+        if "prev_sampled_token_ids" in kwargs:
+            # In steady state this is the same Neuron future the previous
+            # step's async reply thread is reading in get_output(). NRT replaces
+            # the registered completion fd on a second Await for the same seq.
+            pending = self.async_execution_buffer.get("async_output")
+            with pending._lock if pending is not None else nullcontext():
+                previous = kwargs["prev_sampled_token_ids"].cpu()
+            drafts = kwargs["prev_num_draft_tokens"].cpu()
+            valid = (previous != -1) & (previous < self.input_batch.vocab_size)
+            first = first - (1 + drafts - valid.sum(dim=1))
+        return {
+            rid: int(first[self.input_batch.req_id_to_index[rid]])
+            for rid in self._decode_snapshot_ops
+        }
+
+    def _capture_decode_snapshots(self, ops, samples):
+        # Runs inside sample_tokens on the worker submit thread. A subsequent
+        # execute_model cannot overwrite any slot until the copy has completed.
+        if isinstance(samples, torch.Tensor):
+            if samples.ndim == 1:
+                samples = samples.cpu()[:, None]
+            samples = self._parse_rejection_sampling_output(
+                samples, self.input_batch.vocab_size
+            )
+        copied = {}
+        for rid, start in self._decode_snapshot_starts.items():
+            point, row, _ = ops[rid]
+            column = point - start - 1
+            if 0 <= column < len(samples[self.input_batch.req_id_to_index[rid]]):
+                (slot,) = self._deltanet_state_slots.slots_for([rid])
+                self._copy_decode_snapshot(slot, column, row)
+                copied[rid] = start
+        return copied
+
     def _build_deltanet_snapshot_rows(self) -> torch.Tensor:
-        """Return ``[restore_row, save_row]`` of the DeltaNet snapshots of a prefill.
-
-        The scheduler gives the rows in ``SchedulerOutput.deltanet_snapshot_ops``.
-        Row 0 means "none": the step reads the state row of its request, and it
-        writes its final state to the scratch row.
-
-        Returns:
-            An int64 tensor of 2 values on the device.
-
-        Example:
-            >>> # runner._deltanet_snapshot_ops = {"req-0": (3, 0)}
-            >>> # runner._build_deltanet_snapshot_rows()  # tensor([3, 0])
-        """
+        """Return the row IDs and, for the in-graph ABI, the local snapshot length."""
         req_ids = self.input_batch.req_ids[: self.input_batch.num_reqs]
         ops = getattr(self, "_deltanet_snapshot_ops", None) or {}
+        if envs.VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT:
+            default = (0, 0, 128)
+            rows = ops.get(req_ids[0], default) if req_ids else default
+            return torch.tensor(rows, dtype=torch.int32, device=self.device)
         restore_row, save_row = ops.get(req_ids[0], (0, 0)) if req_ids else (0, 0)
         return torch.tensor(
             [restore_row, save_row], dtype=torch.long, device=self.device
@@ -9957,6 +10037,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         model_output = forward_model(**model_kwargs)
                 else:
                     model_output = self.model(**model_kwargs)
+        if getattr(self, "_decode_snapshot_ops", None):
+            self._decode_snapshot_starts = {}
+            if is_decode_step:
+                self._decode_snapshot_starts = self._decode_snapshot_positions(
+                    model_kwargs
+                )
         if self._tensor_replacer is not None:
             set_active_context(None)
 

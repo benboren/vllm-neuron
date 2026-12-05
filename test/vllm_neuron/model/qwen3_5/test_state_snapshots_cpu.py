@@ -106,7 +106,7 @@ def layer(monkeypatch):
     return built
 
 
-def _prefill(layer, h, start: int, slot: int, rows: tuple[int, int] | None):
+def _prefill(layer, h, start: int, slot: int, rows: tuple[int, ...] | None):
     positions = torch.arange(start, start + h.shape[0])
     return layer(
         h,
@@ -114,7 +114,9 @@ def _prefill(layer, h, start: int, slot: int, rows: tuple[int, int] | None):
         is_prefill=True,
         batch_slot_indices=torch.tensor([slot]),
         deltanet_padding_mask=torch.ones(h.shape[0], dtype=torch.bfloat16),
-        deltanet_snapshot_rows=None if rows is None else torch.tensor(list(rows)),
+        deltanet_snapshot_rows=None
+        if rows is None
+        else torch.tensor(rows, dtype=torch.int32 if len(rows) == 3 else torch.long),
     )
 
 
@@ -220,3 +222,27 @@ def test_without_snapshot_rows_the_layer_has_no_snapshots():
         plain.conv_state.zero_()
     out_none = _prefill(plain, h, 0, slot=0, rows=None)
     assert torch.equal(out_rows, out_none)
+
+
+@pytest.mark.parametrize(
+    "speculative_tokens, write", [(0, "select"), (0, "scatter"), (3, "select")]
+)
+def test_mid_prefill_snapshot_matches_split(speculative_tokens, write):
+    config = _tiny_config()
+    config.neuron_config.num_speculative_tokens = speculative_tokens
+    layer = m.Qwen3_5DeltaNet(config, layer_idx=0)
+    layer._dn_conv_write = write
+    _randomize(layer)
+    h = _inputs(192, layer.hidden_size, seed=9)
+    full = _prefill(layer, h, 0, slot=0, rows=(0, 1, 128))
+    _prefill(layer, h[:128], 0, slot=1, rows=(0, 2))
+    assert torch.equal(layer.conv_snapshot[1], layer.conv_snapshot[2])
+    # The single pass and the split pass sum the fp32 recurrent state in a
+    # different order, so the last bit depends on the CPU's SIMD width.
+    torch.testing.assert_close(
+        layer.recurrent_snapshot[1], layer.recurrent_snapshot[2], rtol=1e-6, atol=1e-8
+    )
+    tail = _prefill(layer, h[128:], 128, slot=1, rows=(0, 0))
+    torch.testing.assert_close(full[128:], tail, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(layer.recurrent_state[0], layer.recurrent_state[1])
+    assert torch.equal(layer.conv_state[0], layer.conv_state[1])

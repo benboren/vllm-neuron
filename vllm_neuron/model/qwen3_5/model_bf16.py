@@ -1450,6 +1450,7 @@ class Qwen3_5DeltaNet(nn.Module):
         slot_idx: torch.Tensor,
         new_conv_state: torch.Tensor,
         deltanet_snapshot_rows: torch.Tensor | None,
+        snap_conv_state: torch.Tensor | None = None,
     ) -> None:
         """Write the conv window of the prefill request to its state row and snapshot row.
 
@@ -1469,6 +1470,8 @@ class Qwen3_5DeltaNet(nn.Module):
         earlier compiler (vLLM 0.27.1 image) did so at 256 too, and the bucket took
         83 ms. Both writes give the buffers the same values.
         """
+        if snap_conv_state is None:
+            snap_conv_state = new_conv_state
         if getattr(self, "_dn_conv_write", "select") == "scatter":
             self.conv_state.index_put_(
                 (slot_idx,), new_conv_state.to(self.conv_state.dtype)
@@ -1476,19 +1479,23 @@ class Qwen3_5DeltaNet(nn.Module):
             if deltanet_snapshot_rows is not None:
                 self.conv_snapshot.index_put_(
                     (deltanet_snapshot_rows[1:2],),
-                    new_conv_state.to(self.conv_snapshot.dtype),
+                    snap_conv_state.to(self.conv_snapshot.dtype),
                 )
             return
 
-        def _select_write(buf: torch.Tensor, row: torch.Tensor) -> None:
+        def _select_write(
+            buf: torch.Tensor, row: torch.Tensor, state: torch.Tensor
+        ) -> None:
             rows = buf.shape[0]
             row_ids = torch.arange(rows, device=row.device).reshape(rows, 1, 1)
             hit = row[:1].long().reshape(1, 1, 1) == row_ids
-            buf.copy_(torch.where(hit, new_conv_state.to(buf.dtype), buf))
+            buf.copy_(torch.where(hit, state.to(buf.dtype), buf))
 
-        _select_write(self.conv_state, slot_idx)
+        _select_write(self.conv_state, slot_idx, new_conv_state)
         if deltanet_snapshot_rows is not None:
-            _select_write(self.conv_snapshot, deltanet_snapshot_rows[1:2])
+            _select_write(
+                self.conv_snapshot, deltanet_snapshot_rows[1:2], snap_conv_state
+            )
 
     def _recurrent_step(
         self,
@@ -1909,7 +1916,8 @@ class Qwen3_5DeltaNet(nn.Module):
         g: torch.Tensor,
         beta: torch.Tensor,
         initial_state: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        snap_len: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         """Sequential DeltaNet forward for prefill (pure PyTorch, no NKI)."""
         B, H, S, k_dim = query.shape
         v_dim = value.shape[-1]
@@ -1926,6 +1934,7 @@ class Qwen3_5DeltaNet(nn.Module):
         else:
             state = initial_state.float()
 
+        snap_state = state
         outputs = []
         for t in range(S):
             q_t = query[:, :, t]  # [B, H, k_dim]
@@ -1938,10 +1947,14 @@ class Qwen3_5DeltaNet(nn.Module):
             kv_mem = (state * k_t.unsqueeze(-1)).sum(dim=-2)  # [B, H, v_dim]
             delta = (v_t - kv_mem) * beta_t
             state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+            if snap_len is not None and (t + 1) % 128 == 0:
+                snap_state = torch.where(snap_len == t + 1, state, snap_state)
             output_t = (state * q_t.unsqueeze(-1)).sum(dim=-2)  # [B, H, v_dim]
             outputs.append(output_t)
 
         output = torch.stack(outputs, dim=2)  # [B, H, S, v_dim]
+        if snap_len is not None:
+            return output, state, snap_state
         return output, state
 
     def _nki_chunked_forward(
@@ -2033,7 +2046,8 @@ class Qwen3_5DeltaNet(nn.Module):
         g: torch.Tensor,
         beta: torch.Tensor,
         initial_state: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        snap_len: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         """Fused chunked DeltaNet prefill via the v2 NKI kernel.
 
         query and key are [B, S, Hk, dk] without the GQA repeat, and value is
@@ -2045,7 +2059,10 @@ class Qwen3_5DeltaNet(nn.Module):
         Returns the output [B, Hv, S, dv] and the final state [B, Hv, dk, dv],
         both float32, like `_nki_chunked_forward`.
         """
-        from vllm_neuron.nki.deltanet.fused_v2 import deltanet_prefill_v2
+        from vllm_neuron.nki.deltanet.fused_v2 import (
+            deltanet_prefill_v2,
+            deltanet_prefill_v2_with_snap,
+        )
 
         q = _swap_adjacent_dims(query)
         k = _swap_adjacent_dims(key)
@@ -2083,41 +2100,55 @@ class Qwen3_5DeltaNet(nn.Module):
         lower_mask, identity_mat, upper_diag_mask, level_masks = (
             _deltanet_v2_masks_device(query.device)
         )
-        wrapped_kernel = wrap_nki(deltanet_prefill_v2)
+        wrapped_kernel = wrap_nki(
+            deltanet_prefill_v2 if snap_len is None else deltanet_prefill_v2_with_snap
+        )
         options = dict(
             formulation=getattr(self, "_dn_formulation", "fused"),
             gemm_dtype=getattr(self, "_dn_gemm_dtype", "fp32"),
             inverse_dtype=getattr(self, "_dn_inverse_dtype", "fp32"),
             lookahead=getattr(self, "_dn_lookahead", 0),
-            revision=1,
+            revision=1 if snap_len is None else 2,
         )
 
+        snapshot_args = ()
+        if snap_len is not None:
+            snap_chunk_idx = (
+                ((snap_len // 128) - 1).clamp(0, S // 128 - 1).reshape(1, 1).int()
+            )
+            snapshot_args = (snap_chunk_idx,)
+        snapshots = []
         outputs = []
         states = []
         for kh_start in range(0, BHk, kh_per_launch):
             kh_end = kh_start + kh_per_launch
             vh_start = kh_start * group
             vh_end = kh_end * group
-            out_part, state_part = wrapped_kernel[grid](
+            parts = wrapped_kernel[grid](
                 q_flat[kh_start:kh_end],
                 k_flat[kh_start:kh_end],
                 v_flat[vh_start:vh_end],
                 g_flat[vh_start:vh_end],
                 beta_flat[vh_start:vh_end],
                 state_flat[vh_start:vh_end],
+                *snapshot_args,
                 lower_mask,
                 identity_mat,
                 upper_diag_mask,
                 level_masks,
                 **options,
             )
-            outputs.append(out_part)
-            states.append(state_part)
+            outputs.append(parts[0])
+            states.append(parts[1])
+            if snap_len is not None:
+                snapshots.append(parts[2])
 
         output_flat = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
         final_state_flat = states[0] if len(states) == 1 else torch.cat(states, dim=0)
         output = output_flat.reshape(B, Hv, S, v_dim)
         new_state = final_state_flat.reshape(B, Hv, k_dim, v_dim)
+        if snap_len is not None:
+            return output, new_state, torch.cat(snapshots, dim=0).reshape_as(new_state)
         return output, new_state
 
     def _project_inputs(self, hidden_states):
@@ -2147,8 +2178,10 @@ class Qwen3_5DeltaNet(nn.Module):
 
         ``deltanet_snapshot_rows`` is ``[restore_row, save_row]`` of a prefill step
         with prefix caching. A restore row other than 0 gives the initial state.
-        The step writes its final state to the save row (row 0 is a scratch row).
+        An optional third entry selects the local prefix length to save. Otherwise
+        the step saves its final state. Row 0 is a scratch row.
         """
+        snap_len = None
         has_snapshot_rows = deltanet_snapshot_rows is not None
         if not is_prefill or getattr(self, "num_snapshot_rows", 0) < 2:
             deltanet_snapshot_rows = None
@@ -2348,26 +2381,34 @@ class Qwen3_5DeltaNet(nn.Module):
             # last K-1 real positions are conv_in[real_len : real_len + K-1], which
             # is always in range and spans the chunk boundary when real_len < K-1.
             real_len = deltanet_padding_mask.float().sum().to(torch.int32)
-            conv_idx = real_len + torch.arange(
-                k_minus_1, device=qkv.device, dtype=torch.int32
-            )
-            if token_major:
-                # [K-1, qkv_per_rank] -> the state layout [1, qkv_per_rank, K-1]
-                new_conv_state = (
-                    conv_in.index_select(0, conv_idx.long())
-                    .transpose(0, 1)
-                    .unsqueeze(0)
-                    .contiguous()
-                )
-            else:
-                new_conv_state = conv_in.index_select(-1, conv_idx.long()).contiguous()
+            offsets = torch.arange(k_minus_1, device=qkv.device, dtype=torch.int32)
+
+            def conv_window(length):
+                idx = (length + offsets).long()
+                if token_major:
+                    return (
+                        conv_in.index_select(0, idx)
+                        .transpose(0, 1)
+                        .unsqueeze(0)
+                        .contiguous()
+                    )
+                return conv_in.index_select(-1, idx).contiguous()
+
+            new_conv_state = conv_window(real_len)
+            snap_conv_state = new_conv_state
+            if (
+                deltanet_snapshot_rows is not None
+                and deltanet_snapshot_rows.shape[0] == 3
+            ):
+                snap_len = deltanet_snapshot_rows[2].int().clamp(0, seq_len)
+                snap_conv_state = conv_window(snap_len)
             if self.num_speculative_tokens:
                 self.conv_state[slot_idx, :, :k_minus_1] = new_conv_state
                 if deltanet_snapshot_rows is not None:
-                    self.conv_snapshot[deltanet_snapshot_rows[1:2]] = new_conv_state
+                    self.conv_snapshot[deltanet_snapshot_rows[1:2]] = snap_conv_state
             else:
                 self._write_prefill_conv_state(
-                    slot_idx, new_conv_state, deltanet_snapshot_rows
+                    slot_idx, new_conv_state, deltanet_snapshot_rows, snap_conv_state
                 )
             qkv_post_conv = F.silu(conv_out)
             if not token_major:
@@ -2557,18 +2598,37 @@ class Qwen3_5DeltaNet(nn.Module):
                         reset_mask, torch.zeros_like(recurrent_state), recurrent_state
                     )
 
-                if _nki_prefill and getattr(self, "_dn_prefill_kernel", "v1") == "v2":
-                    output, new_recurrent_state = self._nki_chunked_forward_v2(
-                        query_kh, key_kh, value_md, g, beta, initial_state=recurrent_state
+                if _nki_prefill and (
+                    snap_len is not None
+                    or getattr(self, "_dn_prefill_kernel", "v1") == "v2"
+                ):
+                    states = self._nki_chunked_forward_v2(
+                        query_kh,
+                        key_kh,
+                        value_md,
+                        g,
+                        beta,
+                        initial_state=recurrent_state,
+                        snap_len=snap_len,
                     )
                 elif _nki_prefill:
-                    output, new_recurrent_state = self._nki_chunked_forward(
+                    states = self._nki_chunked_forward(
                         query, key, value, g, beta, initial_state=recurrent_state
                     )
                 else:
-                    output, new_recurrent_state = self._chunked_forward(
-                        query, key, value, g, beta, initial_state=recurrent_state
+                    states = self._chunked_forward(
+                        query,
+                        key,
+                        value,
+                        g,
+                        beta,
+                        initial_state=recurrent_state,
+                        snap_len=snap_len,
                     )
+                output, new_recurrent_state = states[:2]
+                snap_recurrent_state = (
+                    states[2] if snap_len is not None else new_recurrent_state
+                )
             elif spec_decode:
                 steps = []
                 for i in range(seq_len):
@@ -2659,11 +2719,10 @@ class Qwen3_5DeltaNet(nn.Module):
                     (slot_idx,), new_recurrent_state.to(self.recurrent_state.dtype)
                 )
         if deltanet_snapshot_rows is not None:
-            # Write the same bf16 state that the request row holds. A hit that
-            # restores it then starts from the bits that a miss continues from.
+            # Match the dtype used to resume a request at a step boundary.
             self.recurrent_snapshot.index_put_(
                 (deltanet_snapshot_rows[1:2],),
-                new_recurrent_state.to(self.recurrent_snapshot.dtype),
+                snap_recurrent_state.to(self.recurrent_snapshot.dtype),
             )
 
         # ── Output: norm → gate → project ──
@@ -3000,6 +3059,32 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
     # snapshot rows and the NEFFs at TP=4 and TP=8 with decode batch [32]
     # (NeuronWorker._get_kv_cap_fraction). 0.30 runs out of device memory at TP=4.
     default_kv_cap_fraction = 0.23
+
+    @torch.no_grad()
+    def save_decode_deltanet_snapshot(self, slot_idx, col_idx, snap_row):
+        """Copy the checkpoint after input column col_idx into one snapshot row."""
+        for layer in self.model.layers:
+            if layer.is_full_attention:
+                continue
+            attn = layer.self_attn
+            state = attn.recurrent_state
+            if state.ndim == 5:
+                rec = state.flatten(0, 1).index_select(
+                    0, slot_idx * state.size(1) + col_idx
+                )
+            else:
+                rec = state.index_select(0, slot_idx)
+            taps = torch.arange(attn.conv_snapshot.size(-1), device=col_idx.device)
+            conv = attn.conv_state.index_select(0, slot_idx).index_select(
+                -1, taps + col_idx
+            )
+            for dest, value in (
+                (attn.recurrent_snapshot, rec),
+                (attn.conv_snapshot, conv),
+            ):
+                dest.index_copy_(0, snap_row, value)
+        # A bounded host read waits for this invocation (including its mutations).
+        return (rec.flatten()[:1],)
 
     uses_deltanet_rollback = True
     model_cls = Qwen3_5Model

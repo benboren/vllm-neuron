@@ -121,7 +121,10 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_DELTANET_KGROUPS_PER_LAUNCH: int = 0
     VLLM_NEURON_BACKEND_DELTANET_DECODE_KERNEL: str = "inplace"
     VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE: str = "select"
+    VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT: bool = False
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ROWS: int | None = None
+    VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT: bool = False
+    VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_STEP: int = 128
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ALIGN: int = 128
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_TAIL_MARGIN: int = 64
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_POLICY: str = "both"
@@ -643,6 +646,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE", "select"
     ).lower(),
     # ============ DeltaNet state snapshots for prefix caching ===============
+    # Capture an aligned prefix inside the prefill graph.
+    "VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT": lambda: (
+        os.getenv("VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT") == "1"
+    ),
     # Rows of the DeltaNet snapshot buffers, row 0 included (row 0 is a scratch
     # row). 0 disables the snapshots. Prefix caching (--enable-prefix-caching)
     # on a DeltaNet model needs 2 or more rows: without a snapshot, a cache hit
@@ -652,6 +659,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # See vllm_neuron/vllm/core/deltanet_snapshots.py.
     "VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ROWS": lambda: maybe_convert_int(
         os.getenv("VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ROWS")
+    ),
+    "VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT": lambda: (
+        os.getenv("VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT", "0") == "1"
+    ),
+    "VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_STEP": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_STEP", "128")
     ),
     # Alignment of a snapshot position in tokens. Use a multiple of the KV block
     # size and of the DeltaNet prefill chunk (128).

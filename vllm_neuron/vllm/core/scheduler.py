@@ -7,6 +7,7 @@ It uses a holdback queue pattern for cleaner request management and
 bucket-aware admission control.
 """
 
+import os
 import logging
 import time
 from collections import deque
@@ -427,7 +428,45 @@ class NeuronScheduler(Scheduler):
                 if grammar is not None:
                     grammar.rollback(len(jf_tokens))
 
+        decode_ops = getattr(scheduler_output, "decode_snapshot_ops", None)
+        if decode_ops:
+            # Retain the actual request through stop-token processing, which can
+            # free it. A stale/aborted delivery cannot certify a new prefix.
+            live = {
+                rid: req
+                for rid in decode_ops
+                if (req := self.requests.get(rid))
+                and not req.is_finished()
+                and not req.num_stale_output_tokens
+            }
+            # The last emitted token is the first input to this verify step.
+            # Its successor (the bonus sample) has no checkpoint in this step.
+            starts = {rid: req.num_tokens - 1 for rid, req in live.items()}
         result = super().update_from_output(scheduler_output, model_runner_output)
+        if decode_ops:
+            copied = getattr(model_runner_output, "decode_snapshot_starts", None)
+            for rid, (point, _, owner) in decode_ops.items():
+                req = live.get(rid)
+                key = None
+                if (
+                    copied is not None
+                    and rid in copied
+                    and req is not None
+                    and getattr(req, "_dn_decode_owner", None) == owner
+                    and starts[rid] == copied[rid]
+                    and req.num_tokens >= point
+                ):
+                    key = self._dn_snapshots.key_at(req.block_hashes, point)
+                    req._dn_decode_key = key
+                    req._dn_decode_point = point
+                self._dn_snapshots.finish_decode(
+                    owner, copied is None or rid in copied, key
+                )
+
+                if req is not None:
+                    self._retire_decode_parent(req)
+        for row in getattr(scheduler_output, "_dn_read_pins", ()):
+            self._dn_snapshots.release_restore(row)
 
         # Prefill-async pipeline: retire producers from the send-lane once their
         # KV send completes. super() above frees a finished-sending req and deletes
@@ -508,6 +547,13 @@ class NeuronScheduler(Scheduler):
                 "or serve with --no-enable-prefix-caching."
             )
         self._dn_snapshots = DeltaNetSnapshotTable(
+            retire_parent=os.getenv("VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_RETIRE_PARENT") == "1",
+            hash_block_size=(
+                self.hash_block_size
+                if envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT
+                else None
+            ),
+            in_graph_snapshot=envs.VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT,
             num_rows=rows,
             block_size=self.block_size,
             align=envs.VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ALIGN,
@@ -515,6 +561,19 @@ class NeuronScheduler(Scheduler):
             policy=envs.VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_POLICY,
             junction_min_tokens=envs.VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_JUNCTION_MIN,
         )
+        self._dn_decode_step = 0
+        if envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT:
+            self._dn_decode_step = (
+                envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_STEP
+            )
+            if (
+                self._dn_decode_step <= 0
+                or self._dn_decode_step % self._dn_snapshots.align
+            ):
+                raise ValueError(
+                    "Decode snapshot step must be a positive multiple of snapshot alignment"
+                )
+            self._dn_decode_serial = 0
         # The base scheduler calls _deltanet_split_end through this hook. vLLM
         # sets the flag only for the Mamba cache groups of its KV pool, and this
         # model keeps its state outside the pool.
@@ -530,6 +589,32 @@ class NeuronScheduler(Scheduler):
             self._dn_snapshots.policy,
             self._dn_snapshots.junction_min_tokens,
         )
+
+    def _release_queued_restore(self, request):
+        if row := getattr(request, "_dn_queued_row", 0):
+            self._dn_snapshots.release_restore(row)
+            request._dn_queued_row = 0
+
+    def _retire_decode_parent(self, request):
+        table = getattr(self, "_dn_snapshots", None)
+        if table is None or not table.retire_parent or request.num_preemptions:
+            return
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        ):
+            return
+        table.complete_turn(
+            getattr(request, "_dn_decode_key", None),
+            getattr(request, "_dn_decode_owner", None),
+        )
+        if parent := getattr(request, "_dn_parent", None):
+            self._dn_snapshots.retire(
+                request.block_hashes,
+                parent,
+                getattr(request, "_dn_decode_point", 0),
+                getattr(request, "_dn_decode_owner", None),
+            )
 
     def _dn_get_computed_blocks(self, request: Request):
         """Cut the prefix cache hit of a request to its longest snapshot.
@@ -554,6 +639,17 @@ class NeuronScheduler(Scheduler):
             pos, row = table.lookup(request.block_hashes, num_tokens)
         if pos < num_tokens:
             blocks = self.kv_cache_manager.truncate_computed_blocks(blocks, pos)
+        if table.retire_parent:
+            self._release_queued_restore(request)
+            request._dn_parent = None
+            if row:
+                if not hasattr(request, "_dn_reader"):
+                    request._dn_reader = object()
+                origin = table.pin_restore(
+                    table.key_at(request.block_hashes, pos), row, request._dn_reader
+                )
+                request._dn_queued_row = row
+                request._dn_queued_parent = (pos, origin)
         self._dn_restore[request.request_id] = (pos, row)
         junction = num_tokens if num_tokens > pos else 0
         return blocks, pos, junction
@@ -610,8 +706,8 @@ class NeuronScheduler(Scheduler):
 
         The worker reads ``scheduler_output.deltanet_snapshot_ops``: a map from a
         request id to ``(restore_row, save_row)``. Row 0 means "none". The first
-        step of a request restores the snapshot of its cache hit. A step that ends
-        at a save point saves the state at its end.
+        step of a request restores the snapshot of its cache hit. In-graph
+        ops append the local prefix length to capture.
 
         Args:
             scheduler_output: The output of this step. Its token counts are the
@@ -619,7 +715,7 @@ class NeuronScheduler(Scheduler):
         """
         table = self._dn_snapshots
         assert table is not None
-        ops: dict[str, tuple[int, int]] = {}
+        ops: dict[str, tuple[int, ...]] = {}
         starts: list[tuple[str, int, bool]] = [
             (new_req.req_id, new_req.num_computed_tokens, True)
             for new_req in scheduler_output.scheduled_new_reqs
@@ -633,6 +729,37 @@ class NeuronScheduler(Scheduler):
                 )
         for req_id, start, first in starts:
             request = self.requests.get(req_id)
+            if (
+                getattr(self, "_dn_decode_step", 0)
+                and request is not None
+                and start >= request.num_prompt_tokens
+            ):
+                # Only the preceding verification can still reject inputs. The
+                # scheduler position is its optimistic upper bound.
+                width = scheduler_output.num_scheduled_tokens[req_id]
+                confirmed = min(
+                    start, max(request.num_prompt_tokens, request.num_tokens - 1)
+                )
+                step = self._dn_decode_step
+                point = (confirmed // step + 1) * step
+                if point <= start + width and req_id not in self._pending_jf_tokens:
+                    owner = getattr(request, "_dn_decode_owner", None)
+                    if owner is None:
+                        self._dn_decode_serial += 1
+                        owner = request._dn_decode_owner = self._dn_decode_serial
+                    row = table.reserve_decode(
+                        owner,
+                        getattr(request, "_dn_decode_key", None),
+                        {r for _, r in self._dn_restore.values()},
+                    )
+                    if row:
+                        if not hasattr(scheduler_output, "decode_snapshot_ops"):
+                            scheduler_output.decode_snapshot_ops = {}
+                        scheduler_output.decode_snapshot_ops[req_id] = (
+                            point,
+                            row,
+                            owner,
+                        )
             if request is None or start >= request.num_prompt_tokens:
                 continue
             restore_row = 0
@@ -641,18 +768,38 @@ class NeuronScheduler(Scheduler):
                 if pos > 0 and pos == start:
                     restore_row = row
                     table.stats.restored_tokens += pos
+                    if table.retire_parent:
+                        request._dn_parent = request._dn_queued_parent
+                        request._dn_queued_row = 0
+                        if not hasattr(scheduler_output, "_dn_read_pins"):
+                            scheduler_output._dn_read_pins = []
+                        scheduler_output._dn_read_pins.append(row)
+                elif table.retire_parent:
+                    self._release_queued_restore(request)
             end = start + scheduler_output.num_scheduled_tokens.get(req_id, 0)
+            junction = getattr(request, "shared_prefix_boundary", 0)
+            if table.in_graph_snapshot:
+                point = table.save_point_in_step(
+                    start, end, request.num_prompt_tokens, junction
+                )
+            else:
+                point = (
+                    end
+                    if table.is_save_point(end, request.num_prompt_tokens, junction)
+                    else 0
+                )
             save_row = 0
-            if table.is_save_point(
-                end,
-                request.num_prompt_tokens,
-                getattr(request, "shared_prefix_boundary", 0),
-            ):
+            if point:
                 save_row = table.save_at(
-                    request.block_hashes, end, keep_row=restore_row
+                    request.block_hashes, point, keep_row=restore_row
                 )
             if restore_row or save_row:
-                ops[req_id] = (restore_row, save_row)
+                rows = (restore_row, save_row)
+                if table.in_graph_snapshot:
+                    local_tokens = point - start if point else 128
+                    ops[req_id] = (*rows, local_tokens)
+                else:
+                    ops[req_id] = rows
         scheduler_output.deltanet_snapshot_ops = ops
         now = time.monotonic()
         if now - self._dn_last_log >= 60.0:
@@ -711,6 +858,8 @@ class NeuronScheduler(Scheduler):
         self._pending_jf_tokens.pop(request.request_id, None)
         # Forget the snapshot lookup of a request that leaves before it runs.
         self._dn_restore.pop(request.request_id, None)
+        self._release_queued_restore(request)
+        self._retire_decode_parent(request)
 
         kv_xfer_params, ec_xfer_params = super()._free_request(
             request, delay_free_blocks
