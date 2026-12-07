@@ -164,6 +164,7 @@ class NeuronConfig:
     modules_to_not_convert: list[str] | None = None
     # Bucket configurations for scheduling
     num_batched_tokens_buckets: list[int] | None = None
+    num_speculative_tokens: int = 0
     num_seqs_buckets: list[int] | None = None
     # Decode context-length bucketing. When set, decode is compiled per
     # (batch_bucket, ctx_bucket) pair plus a max_model_len fallback NEFF.
@@ -285,6 +286,7 @@ class NeuronConfig:
             all2all_backend=config_dict.get("all2all_backend"),
             modules_to_not_convert=config_dict.get("modules_to_not_convert"),
             num_batched_tokens_buckets=config_dict.get("num_batched_tokens_buckets"),
+            num_speculative_tokens=config_dict.get("num_speculative_tokens", 0),
             num_seqs_buckets=config_dict.get("num_seqs_buckets"),
             decode_context_length_buckets=config_dict.get(
                 "decode_context_length_buckets"

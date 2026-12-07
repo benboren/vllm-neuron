@@ -7,8 +7,10 @@ It uses a holdback queue pattern for cleaner request management and
 bucket-aware admission control.
 """
 
+import os
 import logging
 import time
+from bisect import bisect_left
 from collections import deque
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -28,10 +30,12 @@ from vllm_neuron.metrics import (
 )
 from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 from vllm_neuron.utils.bucket_utils import (
+    decode_context_headroom,
     get_bucket_for_count,
     get_default_kv_segment_size_buckets,
     get_default_num_seqs_buckets,
     get_max_num_batched_tokens,
+    max_ctx_batch_bucket,
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
@@ -167,6 +171,16 @@ class NeuronScheduler(Scheduler):
 
         # Holdback queue: requests temporarily held back from the base scheduler
         # to enforce Neuron-specific constraints
+        self._short_interleave = os.getenv("VLLM_NEURON_SCHED_SHORT_PREFILL_INTERLEAVE") == "1"
+        self._tail_cap_enabled = (
+            os.getenv("VLLM_NEURON_SCHED_PREFILL_TAIL_CAP") == "1"
+            and self.scheduler_config.enable_chunked_prefill
+        )
+        self._native_mamba_split = self.need_mamba_block_aligned_split
+        self._interleaved_prefill: Request | None = None
+        if self._tail_cap_enabled:
+            # Both base scheduling loops call this per-request hook after KV lookup.
+            self.need_mamba_block_aligned_split = True
         self.holdback_queue: deque[Request] = deque()
 
         # The async-KV last-token-recompute reclassify (see schedule()) is only
@@ -257,9 +271,8 @@ class NeuronScheduler(Scheduler):
 
         # Get max_jump_forward_tokens from config
         neuron_config = vllm_config.additional_config.get("neuron_config", {})
-        self.max_jump_forward_tokens: int = NeuronConfig.from_dict(
-            neuron_config
-        ).max_jump_forward_tokens
+        parsed_config = NeuronConfig.from_dict(neuron_config)
+        self.max_jump_forward_tokens: int = parsed_config.max_jump_forward_tokens
 
         #  Roll back so upstream base update_from_output can re-accept [jf.., bonus].
         if self.max_jump_forward_tokens > 0:
@@ -324,6 +337,37 @@ class NeuronScheduler(Scheduler):
             )
         else:
             self.num_seqs_buckets = get_default_num_seqs_buckets(self.max_num_seqs)
+
+        contexts = neuron_config.get("decode_context_length_buckets")
+        self._max_ctx_batch = max_ctx_batch_bucket(
+            envs.VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX,
+            self.num_seqs_buckets,
+            contexts,
+            self.max_model_len,
+        )
+        if self._max_ctx_batch is not None:
+            # Bound every shape the runner could choose after admissions,
+            # including a JF step or the full speculative draft loop.
+            spec = vllm_config.speculative_config
+            headroom = decode_context_headroom(
+                max(self.num_spec_tokens, self.max_jump_forward_tokens),
+                dflash=spec is not None and spec.method == "dflash",
+            )
+            self._max_multi_batch_computed = max(contexts) - headroom
+            # DP may combine this rank's batch with a peer's longer context.
+            parallel = vllm_config.parallel_config
+            if parallel.data_parallel_size > 1 and (
+                parallel.enable_expert_parallel
+                or max(
+                    parsed_config.attention_dp_size,
+                    parsed_config.embedding_dp_size,
+                    parsed_config.mlp_dp_size,
+                    parsed_config.draft_mlp_dp_size,
+                    parsed_config.lm_head_dp_size,
+                )
+                > 1
+            ):
+                self._max_multi_batch_computed = -1
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -427,7 +471,45 @@ class NeuronScheduler(Scheduler):
                 if grammar is not None:
                     grammar.rollback(len(jf_tokens))
 
+        decode_ops = getattr(scheduler_output, "decode_snapshot_ops", None)
+        if decode_ops:
+            # Retain the actual request through stop-token processing, which can
+            # free it. A stale/aborted delivery cannot certify a new prefix.
+            live = {
+                rid: req
+                for rid in decode_ops
+                if (req := self.requests.get(rid))
+                and not req.is_finished()
+                and not req.num_stale_output_tokens
+            }
+            # The last emitted token is the first input to this verify step.
+            # Its successor (the bonus sample) has no checkpoint in this step.
+            starts = {rid: req.num_tokens - 1 for rid, req in live.items()}
         result = super().update_from_output(scheduler_output, model_runner_output)
+        if decode_ops:
+            copied = getattr(model_runner_output, "decode_snapshot_starts", None)
+            for rid, (point, _, owner) in decode_ops.items():
+                req = live.get(rid)
+                key = None
+                if (
+                    copied is not None
+                    and rid in copied
+                    and req is not None
+                    and getattr(req, "_dn_decode_owner", None) == owner
+                    and starts[rid] == copied[rid]
+                    and req.num_tokens >= point
+                ):
+                    key = self._dn_snapshots.key_at(req.block_hashes, point)
+                    req._dn_decode_key = key
+                    req._dn_decode_point = point
+                self._dn_snapshots.finish_decode(
+                    owner, copied is None or rid in copied, key
+                )
+
+                if req is not None:
+                    self._retire_decode_parent(req)
+        for row in getattr(scheduler_output, "_dn_read_pins", ()):
+            self._dn_snapshots.release_restore(row)
 
         # Prefill-async pipeline: retire producers from the send-lane once their
         # KV send completes. super() above frees a finished-sending req and deletes
@@ -508,6 +590,13 @@ class NeuronScheduler(Scheduler):
                 "or serve with --no-enable-prefix-caching."
             )
         self._dn_snapshots = DeltaNetSnapshotTable(
+            retire_parent=os.getenv("VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_RETIRE_PARENT") == "1",
+            hash_block_size=(
+                self.hash_block_size
+                if envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT
+                else None
+            ),
+            in_graph_snapshot=envs.VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT,
             num_rows=rows,
             block_size=self.block_size,
             align=envs.VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ALIGN,
@@ -515,6 +604,19 @@ class NeuronScheduler(Scheduler):
             policy=envs.VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_POLICY,
             junction_min_tokens=envs.VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_JUNCTION_MIN,
         )
+        self._dn_decode_step = 0
+        if envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT:
+            self._dn_decode_step = (
+                envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT_STEP
+            )
+            if (
+                self._dn_decode_step <= 0
+                or self._dn_decode_step % self._dn_snapshots.align
+            ):
+                raise ValueError(
+                    "Decode snapshot step must be a positive multiple of snapshot alignment"
+                )
+            self._dn_decode_serial = 0
         # The base scheduler calls _deltanet_split_end through this hook. vLLM
         # sets the flag only for the Mamba cache groups of its KV pool, and this
         # model keeps its state outside the pool.
@@ -530,6 +632,32 @@ class NeuronScheduler(Scheduler):
             self._dn_snapshots.policy,
             self._dn_snapshots.junction_min_tokens,
         )
+
+    def _release_queued_restore(self, request):
+        if row := getattr(request, "_dn_queued_row", 0):
+            self._dn_snapshots.release_restore(row)
+            request._dn_queued_row = 0
+
+    def _retire_decode_parent(self, request):
+        table = getattr(self, "_dn_snapshots", None)
+        if table is None or not table.retire_parent or request.num_preemptions:
+            return
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        ):
+            return
+        table.complete_turn(
+            getattr(request, "_dn_decode_key", None),
+            getattr(request, "_dn_decode_owner", None),
+        )
+        if parent := getattr(request, "_dn_parent", None):
+            self._dn_snapshots.retire(
+                request.block_hashes,
+                parent,
+                getattr(request, "_dn_decode_point", 0),
+                getattr(request, "_dn_decode_owner", None),
+            )
 
     def _dn_get_computed_blocks(self, request: Request):
         """Cut the prefix cache hit of a request to its longest snapshot.
@@ -554,9 +682,35 @@ class NeuronScheduler(Scheduler):
             pos, row = table.lookup(request.block_hashes, num_tokens)
         if pos < num_tokens:
             blocks = self.kv_cache_manager.truncate_computed_blocks(blocks, pos)
+        if table.retire_parent:
+            self._release_queued_restore(request)
+            request._dn_parent = None
+            if row:
+                if not hasattr(request, "_dn_reader"):
+                    request._dn_reader = object()
+                origin = table.pin_restore(
+                    table.key_at(request.block_hashes, pos), row, request._dn_reader
+                )
+                request._dn_queued_row = row
+                request._dn_queued_parent = (pos, origin)
         self._dn_restore[request.request_id] = (pos, row)
         junction = num_tokens if num_tokens > pos else 0
         return blocks, pos, junction
+
+    def _prefill_tail_cap(self, remaining_tokens: int) -> int:
+        """Split a final chunk only when two buckets save at least 1024 tokens."""
+        buckets = self.num_batched_tokens_buckets
+        index = bisect_left(buckets, remaining_tokens)
+        if index == 0 or index == len(buckets):
+            return remaining_tokens
+        current = buckets[index]
+        if current < 4096 or current == remaining_tokens:
+            return remaining_tokens
+        previous = buckets[index - 1]
+        tail_bucket = buckets[bisect_left(buckets, remaining_tokens - previous)]
+        if current - previous - tail_bucket >= 1024:
+            return previous
+        return remaining_tokens
 
     def _mamba_block_aligned_split(
         self,
@@ -565,7 +719,7 @@ class NeuronScheduler(Scheduler):
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
     ) -> int:
-        """Cut a prefill step at the next DeltaNet snapshot save point.
+        """Cap a final prefill chunk before applying mandatory state-cache cuts.
 
         The base scheduler calls this hook for each prefill step when
         ``need_mamba_block_aligned_split`` is set.
@@ -579,20 +733,29 @@ class NeuronScheduler(Scheduler):
         Returns:
             The token count of the step after the cut.
         """
-        table = self._dn_snapshots
-        if table is None:
-            return super()._mamba_block_aligned_split(
-                request,
-                num_new_tokens,
-                num_new_local_computed_tokens,
-                num_external_computed_tokens,
-            )
         start = (
             request.num_computed_tokens
             + num_new_local_computed_tokens
             + num_external_computed_tokens
         )
         num_prompt_tokens = request.num_prompt_tokens
+        if (
+            self._tail_cap_enabled
+            and request is not self._interleaved_prefill
+            and num_new_tokens == num_prompt_tokens - start
+        ):
+            num_new_tokens = self._prefill_tail_cap(num_new_tokens)
+
+        table = self._dn_snapshots
+        if table is None:
+            if self._native_mamba_split:
+                return super()._mamba_block_aligned_split(
+                    request,
+                    num_new_tokens,
+                    num_new_local_computed_tokens,
+                    num_external_computed_tokens,
+                )
+            return num_new_tokens
         if start >= num_prompt_tokens:
             return num_new_tokens
         end = table.split_end(
@@ -610,8 +773,8 @@ class NeuronScheduler(Scheduler):
 
         The worker reads ``scheduler_output.deltanet_snapshot_ops``: a map from a
         request id to ``(restore_row, save_row)``. Row 0 means "none". The first
-        step of a request restores the snapshot of its cache hit. A step that ends
-        at a save point saves the state at its end.
+        step of a request restores the snapshot of its cache hit. In-graph
+        ops append the local prefix length to capture.
 
         Args:
             scheduler_output: The output of this step. Its token counts are the
@@ -619,7 +782,7 @@ class NeuronScheduler(Scheduler):
         """
         table = self._dn_snapshots
         assert table is not None
-        ops: dict[str, tuple[int, int]] = {}
+        ops: dict[str, tuple[int, ...]] = {}
         starts: list[tuple[str, int, bool]] = [
             (new_req.req_id, new_req.num_computed_tokens, True)
             for new_req in scheduler_output.scheduled_new_reqs
@@ -633,6 +796,37 @@ class NeuronScheduler(Scheduler):
                 )
         for req_id, start, first in starts:
             request = self.requests.get(req_id)
+            if (
+                getattr(self, "_dn_decode_step", 0)
+                and request is not None
+                and start >= request.num_prompt_tokens
+            ):
+                # Only the preceding verification can still reject inputs. The
+                # scheduler position is its optimistic upper bound.
+                width = scheduler_output.num_scheduled_tokens[req_id]
+                confirmed = min(
+                    start, max(request.num_prompt_tokens, request.num_tokens - 1)
+                )
+                step = self._dn_decode_step
+                point = (confirmed // step + 1) * step
+                if point <= start + width and req_id not in self._pending_jf_tokens:
+                    owner = getattr(request, "_dn_decode_owner", None)
+                    if owner is None:
+                        self._dn_decode_serial += 1
+                        owner = request._dn_decode_owner = self._dn_decode_serial
+                    row = table.reserve_decode(
+                        owner,
+                        getattr(request, "_dn_decode_key", None),
+                        {r for _, r in self._dn_restore.values()},
+                    )
+                    if row:
+                        if not hasattr(scheduler_output, "decode_snapshot_ops"):
+                            scheduler_output.decode_snapshot_ops = {}
+                        scheduler_output.decode_snapshot_ops[req_id] = (
+                            point,
+                            row,
+                            owner,
+                        )
             if request is None or start >= request.num_prompt_tokens:
                 continue
             restore_row = 0
@@ -641,18 +835,38 @@ class NeuronScheduler(Scheduler):
                 if pos > 0 and pos == start:
                     restore_row = row
                     table.stats.restored_tokens += pos
+                    if table.retire_parent:
+                        request._dn_parent = request._dn_queued_parent
+                        request._dn_queued_row = 0
+                        if not hasattr(scheduler_output, "_dn_read_pins"):
+                            scheduler_output._dn_read_pins = []
+                        scheduler_output._dn_read_pins.append(row)
+                elif table.retire_parent:
+                    self._release_queued_restore(request)
             end = start + scheduler_output.num_scheduled_tokens.get(req_id, 0)
+            junction = getattr(request, "shared_prefix_boundary", 0)
+            if table.in_graph_snapshot:
+                point = table.save_point_in_step(
+                    start, end, request.num_prompt_tokens, junction
+                )
+            else:
+                point = (
+                    end
+                    if table.is_save_point(end, request.num_prompt_tokens, junction)
+                    else 0
+                )
             save_row = 0
-            if table.is_save_point(
-                end,
-                request.num_prompt_tokens,
-                getattr(request, "shared_prefix_boundary", 0),
-            ):
+            if point:
                 save_row = table.save_at(
-                    request.block_hashes, end, keep_row=restore_row
+                    request.block_hashes, point, keep_row=restore_row
                 )
             if restore_row or save_row:
-                ops[req_id] = (restore_row, save_row)
+                rows = (restore_row, save_row)
+                if table.in_graph_snapshot:
+                    local_tokens = point - start if point else 128
+                    ops[req_id] = (*rows, local_tokens)
+                else:
+                    ops[req_id] = rows
         scheduler_output.deltanet_snapshot_ops = ops
         now = time.monotonic()
         if now - self._dn_last_log >= 60.0:
@@ -711,6 +925,8 @@ class NeuronScheduler(Scheduler):
         self._pending_jf_tokens.pop(request.request_id, None)
         # Forget the snapshot lookup of a request that leaves before it runs.
         self._dn_restore.pop(request.request_id, None)
+        self._release_queued_restore(request)
+        self._retire_decode_parent(request)
 
         kv_xfer_params, ec_xfer_params = super()._free_request(
             request, delay_free_blocks
@@ -1192,7 +1408,7 @@ class NeuronScheduler(Scheduler):
 
         return get_bucket_for_count(token_count, self.num_batched_tokens_buckets)
 
-    def can_schedule(self, request: Request) -> bool:
+    def can_schedule(self, request: Request, *, at_chunk_boundary: bool = False) -> bool:
         """Admission control for scheduling requests.
 
         Determines if a new request can be scheduled based on:
@@ -1216,7 +1432,7 @@ class NeuronScheduler(Scheduler):
             return False
 
         # There is already an active prefill request in the running queue
-        if self.has_prefill_in_running:
+        if not at_chunk_boundary and self.has_prefill_in_running:
             return False
 
         # Check prefill batch capacity (only 1 prefill at a time)
@@ -1514,6 +1730,87 @@ class NeuronScheduler(Scheduler):
 
         return scheduler_output
 
+    def _one_chunk_waiter(self, req: Request) -> bool:
+        """Check the restorable prefix without acquiring a KV block or snapshot pin."""
+        if (
+            req.status != RequestStatus.WAITING
+            or req.num_computed_tokens
+            or req.has_encoder_inputs
+            or req.num_tokens != req.num_prompt_tokens
+        ):
+            return False
+        start = junction = 0
+        manager = self.kv_cache_manager
+        table = self._dn_snapshots
+        if table is None and self._native_mamba_split:
+            return False
+        if manager.prefix_cache_lookup_enabled(req):
+            _, start, _ = manager.coordinator.find_longest_cache_hit(
+                req.block_hashes, req.num_tokens - 1
+            )
+            if table is not None:
+                hit = start
+                start, _ = table.peek(req.block_hashes, hit)
+                junction = hit if hit > start else 0
+        end = req.num_prompt_tokens
+        limit = min(4096, self.max_num_scheduled_tokens)
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        if threshold > 0:
+            limit = min(limit, threshold)
+        return 0 < end - start <= limit and (
+            table is None or table.split_end(start, end, end, junction) == end
+        )
+
+    def _short_prefill_pair(self) -> tuple[Request, Request] | None:
+        if (
+            not self.holdback_queue
+            or self.skipped_waiting
+            or self.connector
+            or len(self.running) >= self.max_num_running_reqs
+        ):
+            return None
+        prefills = [req for req in self.running if self._is_prefill_request(req)]
+        if len(prefills) != 1:
+            return None
+        long = prefills[0]
+        if (
+            not long.num_computed_tokens
+            or long.num_prompt_tokens - long.num_computed_tokens <= 4096
+            or getattr(long, "_short_prefill_served", False)
+        ):
+            return None
+        for short in self.holdback_queue:
+            if self.can_schedule(short, at_chunk_boundary=True) and self._one_chunk_waiter(
+                short
+            ):
+                return long, short
+        return None
+
+    def _limit_max_ctx_step(self, running_holdback: list[Request]) -> int | None:
+        """Park excess rows and bound base admissions if this step can need the fallback."""
+        limit = self._max_ctx_batch
+        if limit is None:
+            return None
+        threshold = self._max_multi_batch_computed
+        first_long = next(
+            (r for r in self.running if r.num_computed_tokens > threshold), None
+        )
+        # Base schedule resolves remote and prefix hits internally. A waiter
+        # can arrive with all but its last token already computed.
+        if first_long is None and not any(
+            r.num_tokens - 1 > threshold
+            for queue in (self.waiting, self.skipped_waiting)
+            for r in queue
+        ):
+            return None
+        if len(self.running) > limit:
+            selected = self.running[:limit]
+            if first_long is not None and first_long not in selected:
+                selected[-1] = first_long
+            running_holdback.extend(r for r in self.running if r not in selected)
+            self.running = selected
+        return limit
+
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule requests with prefill/decode separation and bucket padding.
 
@@ -1548,7 +1845,12 @@ class NeuronScheduler(Scheduler):
             self.holdback_queue.append(self.waiting.popleft())
 
         # Step 2: Selectively restore based on can_schedule()
-        while self.holdback_queue:
+        pair = (
+            self._short_prefill_pair()
+            if getattr(self, "_short_interleave", False) and not throttle_prefills
+            else None
+        )
+        while self.holdback_queue and pair is None:
             if self.can_schedule(self.holdback_queue[0]):
                 self.waiting.append(self.holdback_queue.popleft())
             else:
@@ -1568,7 +1870,17 @@ class NeuronScheduler(Scheduler):
         )
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
-        if self.has_prefill_in_running:
+        if pair is not None:
+            long, short = pair
+            running_holdback, self.running = self.running, []
+            if long.num_in_flight_tokens:
+                # Drain the dispatched chunk before switching recurrent state.
+                max_num_running_reqs_override = 0
+            else:
+                self.holdback_queue.remove(short)
+                self.waiting.append(short)
+                max_num_running_reqs_override = 1
+        elif self.has_prefill_in_running:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
             running_holdback = [
                 req for req in self.running if not self._is_prefill_request(req)
@@ -1690,6 +2002,7 @@ class NeuronScheduler(Scheduler):
                 self.skipped_waiting.add_request(req)
 
         # Step 4: Delegate to parent scheduler (sync or async)
+        max_ctx_batch = self._limit_max_ctx_step(running_holdback)
         original_max_num_running_reqs = self.max_num_running_reqs
         if max_num_running_reqs_override is not None:
             self.max_num_running_reqs = max_num_running_reqs_override
@@ -1705,20 +2018,27 @@ class NeuronScheduler(Scheduler):
             hidden_count = len(running_holdback)
             if hidden_count > 0:
                 self.max_num_running_reqs -= hidden_count
+        if max_ctx_batch is not None:
+            self.max_num_running_reqs = min(self.max_num_running_reqs, max_ctx_batch)
         try:
+            # A short waiter may borrow the compute slot for exactly one step.
+            self._interleaved_prefill = pair[1] if pair is not None else None
             scheduler_output = self._call_base_schedule(throttle_prefills)
+            if pair is not None and not long.num_in_flight_tokens:
+                # Bound even a failed allocation to one admission attempt per long prompt.
+                long._short_prefill_served = True
+            if getattr(self, "_dn_snapshots", None) is not None:
+                self._attach_deltanet_snapshot_ops(scheduler_output)
         finally:
+            self._interleaved_prefill = None
             self.max_num_running_reqs = original_max_num_running_reqs
-        if getattr(self, "_dn_snapshots", None) is not None:
-            self._attach_deltanet_snapshot_ops(scheduler_output)
-
-        # Step 5: Restore holdbacks
-        self.running = self.running + running_holdback
-        while self.holdback_queue:
-            self.waiting.append(self.holdback_queue.popleft())
-        # Restore the structured-output grammar waiters held back in Step 3.5.
-        for req in skipped_holdback:
-            self.skipped_waiting.add_request(req)
+            # A parked request stays RUNNING and owns its KV and state row.
+            # Restore it before an abort, preemption, or reset can see the queues.
+            self.running = self.running + running_holdback
+            while self.holdback_queue:
+                self.waiting.append(self.holdback_queue.popleft())
+            for req in skipped_holdback:
+                self.skipped_waiting.add_request(req)
 
         # Check if we can add JF tokens to requests (assuming we're in decode phase).
         is_jf_compatible = (

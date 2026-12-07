@@ -109,8 +109,10 @@ from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
+    decode_context_headroom,
     get_max_num_batched_tokens,
     get_decode_padded_batch_size,
+    max_ctx_batch_bucket,
     pick_kv_segment_size,
     segmented_prefill_supports_q_len,
 )
@@ -378,6 +380,7 @@ class ExecuteModelState(NamedTuple):
     aux_hidden_states: list[torch.Tensor] | None = None
     input_ids: torch.Tensor | None = None
     attn_metadata: dict | None = None
+    max_position_cpu: int | None = None
 
 
 class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
@@ -1124,12 +1127,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self._deltanet_state_slots is not None
             and self.neuron_config.deltanet_snapshot_rows >= 2
         )
-        self._deltanet_snapshot_ops: dict[str, tuple[int, int]] = {}
+        self._decode_snapshot_copy = None
+        self._deltanet_snapshot_ops: dict[str, tuple[int, ...]] = {}
 
         # Parse decode_context_length_buckets — opt-in feature that compiles a
         # 2D bucket grid (batch, seq). Default None preserves today's
         # behavior of compiling decode at max_model_len.
-        if "decode_context_length_buckets" in neuron_config_dict:
+        if neuron_config_dict.get("decode_context_length_buckets") is not None:
             self.neuron_config.decode_context_length_buckets = (
                 validate_decode_context_length_buckets(
                     neuron_config_dict["decode_context_length_buckets"],
@@ -1143,20 +1147,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # kv_segment_size_buckets: user-provided or default-generated.
         #
-        # attention_segmented_cte cannot read a non-packed FP8 K cache (see
-        # validate_fp8_segmented_supported), so the two paths are treated
-        # differently on purpose:
-        #
-        #   - explicit buckets -> raise. Asking for segmented prefill with a
-        #     KV layout that cannot be read is unsatisfiable, and the fix
-        #     (fp8_packed_kv=true) is one line. Silently serving full prefill
-        #     instead would mean a config named "segmented prefill" quietly
-        #     measures the non-segmented path -- accuracy and perf numbers
-        #     attributed to the wrong kernel.
-        #   - defaulted buckets -> fall back to full prefill. Nobody asked for
-        #     segmented prefill here, so auto-enabling it into a hard warmup
-        #     failure is our bug, not the user's (this was the #1904
-        #     regression).
+        # Unsupported layouts reject explicit buckets and default to full prefill.
         if user_set_kv_segment_size_buckets:
             self.neuron_config.kv_segment_size_buckets = (
                 validate_kv_segment_size_buckets(
@@ -1336,6 +1327,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Set up speculative decoding.
         self.drafter: EagleProposer | DFlashProposer | None = None
+        self.is_mtp_spec = False
         self.is_eagle3_spec = False
         self.is_dflash_spec = False
         self._draft_token_ids = None
@@ -1346,12 +1338,45 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self._async_spec_transition_full_draft_cache: dict[str, torch.Tensor] = {}
 
         if self.speculative_config:
-            if self.speculative_config.method == "eagle3":
-                self.is_eagle3_spec = True
+            if self.speculative_config.method in ("eagle3", "mtp"):
+                self.is_mtp_spec = self.speculative_config.method == "mtp"
+                self.is_eagle3_spec = not self.is_mtp_spec
+                if self.is_mtp_spec:
+                    limit = envs.VLLM_NEURON_MTP_MAX_PREFILL_TOKENS
+                    buckets = self.neuron_config.num_batched_tokens_buckets
+                    if limit is not None and max(buckets) > limit:
+                        # Every split bucket must contain real tokens in its last
+                        # chunk, and its chunk graph must be present at warmup.
+                        if (
+                            not self.neuron_config.kv_segment_size_buckets
+                            or not segmented_prefill_supports_q_len(limit)
+                        ):
+                            raise ValueError(
+                                "MTP split prefill needs a chunk size supported by segmented "
+                                "attention so later chunks can attend to cached keys"
+                            )
+                        if (
+                            limit <= 1 + self.speculative_config.num_speculative_tokens
+                            or any(
+                                q % limit or q - limit not in buckets
+                                for q in buckets if q > limit
+                            )
+                        ):
+                            raise ValueError(
+                                "MTP split prefill requires consecutive multiples of "
+                                "the chunk size, starting with a prefill bucket at the limit"
+                            )
+                    self.neuron_config.num_speculative_tokens = (
+                        self.speculative_config.num_speculative_tokens
+                    )
                 self.drafter = EagleProposer(
                     self.vllm_config,
                     self.device,
                     self.on_device_sampling,
+                    pad_b1_to_b2=(
+                        envs.VLLM_NEURON_MTP_PAD_B1_TO_B2
+                        and 2 in (self.neuron_config.num_seqs_buckets or ())
+                    ),
                 )
             elif self.speculative_config.method == "dflash":
                 self.is_dflash_spec = True
@@ -1671,7 +1696,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
     @property
     def is_spec_decode(self) -> bool:
-        return self.is_eagle3_spec or self.is_dflash_spec
+        return (
+            self.is_eagle3_spec
+            or self.is_dflash_spec
+            or getattr(self, "is_mtp_spec", False)
+        )
 
     @property
     def cp_rank(self) -> int:
@@ -1977,7 +2006,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         eager_mode = self.vllm_config.model_config.enforce_eager
         from libtorch_neuronx_lite import envs as libtorch_envs
 
-        skip_graph_capture_backend = (
+        skip_graph_capture_backend = envs.is_native_backend() or (
             libtorch_envs.NEURON_LIBTORCH_DISABLE_GRAPH_CAPTURE_BACKEND
         )
         assert not (eager_mode and not cpu_mode), (
@@ -2118,7 +2147,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Explicit call to force all buffers to use meta.
             self.model = self.model.to("meta")
 
-        if self.is_spec_decode:
+        if self.is_spec_decode and not self.is_mtp_spec:
             if _supports_aux_hidden_states(self.model):
                 if self.is_dflash_spec:
                     assert isinstance(self.drafter, DFlashProposer)
@@ -2177,7 +2206,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         from libtorch_neuronx_lite.compile.platform import get_platform_target
 
         has_fp8 = self.vllm_config.cache_config.cache_dtype in ("fp8", "fp8_e4m3")
-        if not has_fp8 and self.vllm_config.model_config.quantization in ("modelopt",):
+        if not has_fp8 and self.vllm_config.model_config.quantization in (
+            "modelopt",
+            "fp8",
+        ):
             has_fp8 = True
         if not has_fp8:
             has_fp8 = getattr(self.neuron_config, "quantization", None) == "fp8"
@@ -2407,6 +2439,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         policy) or the graph type is ``None``, so the caller leaves the base
         arguments untouched.
         """
+        if graph_type == "prefill":
+            level = envs.VLLM_NEURON_PREFILL_OPT_LEVEL
+            if level is None:
+                return None
+            from vllm_neuron.utils.compiler_args_ctx import with_optimization_level
+
+            return with_optimization_level(self.compile_options["compiler_args"], level)
         if not getattr(self, "_per_graph_compiler_args", False) or graph_type is None:
             return None
         base = list((self.compile_options or {}).get("compiler_args") or [])
@@ -2601,7 +2640,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         For the first decode step after prefill (no prior spec step), or
         when the previous step was not spec decode, returns a dummy
-        ``prev_sampled_token_ids`` filled with zeros and
+        ``prev_sampled_token_ids`` with only column zero valid and
         ``prev_num_draft_tokens`` filled with zeros so the device-side
         correction is a no-op (``1 + num_draft - valid_count == 0``).
 
@@ -2648,7 +2687,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             prev_num_draft_tokens_tensor = torch.full(
                 (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
             )
-        else:
+            if getattr(self, "is_mtp_spec", False):
+                previous = self.async_execution_buffer["prev_req_ids_ordered"]
+                current = self.input_batch.req_ids[: self.input_batch.num_reqs]
+                present = set(previous)
+                counts = [num_spec if req in present else 0 for req in current]
+                counts.extend([num_spec] * (num_reqs_padded - len(counts)))
+                if 0 in counts:
+                    prev_num_draft_tokens_tensor = torch.tensor(
+                        counts, dtype=torch.int32, device=device
+                    )
+                    dummy = torch.tensor(
+                        [0] + [-1] * num_spec, dtype=torch.int32, device=device
+                    )
+                    prev_sampled = torch.where(
+                        prev_num_draft_tokens_tensor[:, None] == 0, dummy, prev_sampled
+                    )
+        elif not getattr(self, "is_mtp_spec", False):
             # First decode step after prefill, or shape mismatch. Pass an
             # all-zero (= all-valid) dummy so valid_count == num_spec + 1.
             # Pair with num_draft == num_spec so:
@@ -2662,6 +2717,24 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             prev_num_draft_tokens_tensor = torch.full(
                 (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
+            )
+        else:
+            # MTP: mark every row as carrying no drafts, so the correction is
+            # a no-op. A meta tensor only needs the shape.
+            if torch.device(device).type == "meta":
+                prev_sampled = torch.empty(
+                    (num_reqs_padded, num_spec + 1), dtype=torch.int32, device=device
+                )
+            else:
+                prev_sampled = (
+                    torch.tensor([0] + [-1] * num_spec, dtype=torch.int32)
+                    .unsqueeze(0)
+                    .expand(num_reqs_padded, -1)
+                    .contiguous()
+                    .to(device)
+                )
+            prev_num_draft_tokens_tensor = torch.zeros(
+                num_reqs_padded, dtype=torch.int32, device=device
             )
 
         return prev_sampled, prev_num_draft_tokens_tensor
@@ -2681,7 +2754,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         data is used when available; otherwise zero/identity dummies are
         returned that make the on-device correction a no-op:
 
-            valid_count == 1 + num_spec → num_rejected == 0
+            valid_count == 1 + prev_num_draft → num_rejected == 0
 
         Always-on injection is required so ``torch.compile`` traces a
         single graph per shape combination (no Python branching on
@@ -5654,10 +5727,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Eagle uses 1 + k target positions followed by k - 1 recurrent
         # draft positions. DFlash follows the target with a k + 1 query block.
-        speculative_headroom = 2 * max_num_draft_tokens
-        if self.is_dflash_spec and max_num_draft_tokens > 0:
-            speculative_headroom += 2
-        needed_seq = max_decode_ctx_len + max(1, speculative_headroom)
+        needed_seq = max_decode_ctx_len + decode_context_headroom(
+            max_num_draft_tokens,
+            mtp_tokens=(
+                self.drafter.num_speculative_tokens
+                if getattr(self, "is_mtp_spec", False)
+                else 0
+            ),
+            dflash=self.is_dflash_spec,
+        )
         return get_bucket_for_count(
             needed_seq,
             self.neuron_config.decode_context_length_buckets + [self.max_model_len],
@@ -6155,8 +6233,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
         # Snapshot rows [restore, save] = [0, 0]: no restore, save to the scratch row.
         if getattr(self, "_deltanet_snapshot_rows_enabled", False):
-            warmup_kwargs["deltanet_snapshot_rows"] = torch.zeros(
-                2, dtype=torch.long, device=device
+            warmup_kwargs["deltanet_snapshot_rows"] = (
+                torch.tensor([0, 0, 128], dtype=torch.int32, device=device)
+                if envs.VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT
+                else torch.zeros(2, dtype=torch.long, device=device)
             )
         if rotary_position_ids is not None:
             warmup_kwargs["rotary_position_ids"] = rotary_position_ids
@@ -6241,7 +6321,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             bucket_size, kv_segment_size, device=device
         )
         try:
-            _ = self.capture_backend_model(**kwargs)
+            with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+                _ = self.capture_backend_model(**kwargs)
         except CaptureComplete:
             logger.debug(
                 "Graph capture for prefill completed: bucket_size=%s, kv_segment_size=%s",
@@ -6346,7 +6427,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             set_active_context(
                 self._tensor_replacer.warmup_context(bucket_size, self.device)
             )
-        model_output = self.model(**warmup_kwargs)
+        with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+            model_output = self.model(**warmup_kwargs)
         self._warmup_nki_sampler(model_output)
         if self.use_async_scheduling:
             self._materialize_warmup_output(model_output)
@@ -6367,7 +6449,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
 
         # === Draft model warmup ===
-        if self.drafter is not None:
+        limit = envs.VLLM_NEURON_MTP_MAX_PREFILL_TOKENS
+        if self.drafter is not None and not (
+            limit is not None and bucket_size > limit and self.is_mtp_spec
+        ):
             logger.info(
                 "Warming up %s for bucket size: %d",
                 self.speculative_config.method.upper(),
@@ -6559,7 +6644,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # for each token.
         decode_warmup_kwargs.update(
             self._deltanet_warmup_inputs(
-                num_slot_rows=num_tokens, num_tokens=num_tokens, device=device
+                num_slot_rows=batch_size, num_tokens=num_tokens, device=device
             )
         )
         # Always inject prev-step kwargs when the model is decorated. The
@@ -6768,6 +6853,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 batch_size,
             )
 
+            if self.is_mtp_spec:
+                self.drafter.graph_extract(
+                    num_tokens=batch_size,
+                    num_reqs=batch_size,
+                    attn_metadata=kwargs["attn_metadata"],
+                    device=device,
+                )
+
             # === Draft model decode graph capture ===
             logger.info(
                 "Capturing %s decode graphs for batch size: %d",
@@ -6790,6 +6883,43 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 attn_metadata=draft_attn_metadata,
                 device=device,
             )
+
+    def _warmup_decode_drafter(self, batch_size, ctx_bucket, single_meta, promoted):
+        """Warm both input widths of the selected draft executable."""
+        if self.is_mtp_spec:
+            if promoted:
+                single_meta = self._build_warmup_attention_metadata(
+                    num_tokens=batch_size,
+                    num_reqs=batch_size,
+                    decode_token_threshold=1,
+                    ctx_bucket=ctx_bucket,
+                )
+            self.drafter.warmup(
+                num_tokens=batch_size,
+                num_reqs=batch_size,
+                attn_metadata=single_meta,
+            )
+
+        # === Draft model warmup ===
+        logger.info(
+            "Warming up %s for batch size: %d",
+            self.speculative_config.method.upper(),
+            batch_size,
+        )
+        num_spec_tokens = self.speculative_config.num_speculative_tokens
+        draft_num_tokens = batch_size * (1 + num_spec_tokens)
+
+        draft_attn_metadata = self._build_warmup_attention_metadata(
+            num_tokens=draft_num_tokens,
+            num_reqs=batch_size,
+            ctx_bucket=ctx_bucket,
+        )
+
+        self.drafter.warmup(
+            num_tokens=draft_num_tokens,
+            num_reqs=batch_size,
+            attn_metadata=draft_attn_metadata,
+        )
 
     def warmup_decode(
         self,
@@ -6817,6 +6947,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             raise RuntimeError(
                 "KV cache not initialized. Call initialize_kv_cache() first."
             )
+        if (
+            getattr(self, "_deltanet_snapshot_rows_enabled", False)
+            and envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_SNAPSHOT
+            and self._decode_snapshot_copy is None
+        ):
+            self._initialize_decode_snapshot_copy()
+            self._copy_decode_snapshot(0, 0, 0)
         logger.info("Warming up decode for batch size: %d", batch_size)
         spec_decode_enabled = (
             self.drafter is not None and self.speculative_config is not None
@@ -6915,26 +7052,27 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 kwargs["input_ids"].shape[0],
             )
 
-            # === Draft model warmup ===
-            logger.info(
-                "Warming up %s for batch size: %d",
-                self.speculative_config.method.upper(),
-                batch_size,
+            promoted = (
+                batch_size == 1 and self.is_mtp_spec
+                and getattr(self.drafter, "pad_b1_to_b2", False)
             )
-            num_spec_tokens = self.speculative_config.num_speculative_tokens
-            draft_num_tokens = batch_size * (1 + num_spec_tokens)
-
-            draft_attn_metadata = self._build_warmup_attention_metadata(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                ctx_bucket=ctx_bucket,
-            )
-
-            self.drafter.warmup(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                attn_metadata=draft_attn_metadata,
-            )
+            # A regular B2 target warms its own draft. The capped fallback
+            # has only a B1 target, so explicitly warm its B2 draft here.
+            if not promoted or (
+                ctx_bucket == self.max_model_len
+                and max_ctx_batch_bucket(
+                    envs.VLLM_NEURON_MAX_DECODE_BATCH_AT_MAX_CTX,
+                    self.neuron_config.num_seqs_buckets,
+                    self.neuron_config.decode_context_length_buckets,
+                    self.max_model_len,
+                ) == 1
+            ):
+                self._warmup_decode_drafter(
+                    2 if promoted else batch_size,
+                    ctx_bucket,
+                    kwargs["attn_metadata"],
+                    promoted,
+                )
 
         # === Jump-forward decode NEFF warmup ===
         # Compile the JF NEFF: (1 + jf_max) tokens per request. Includes
@@ -7748,6 +7886,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # snapshot rows that this step's prefill restores and saves. Kept out of
         # _update_states, which stays a verbatim copy of upstream.
         self._update_deltanet_state_rows(scheduler_output)
+        self._decode_snapshot_ops = getattr(
+            scheduler_output, "decode_snapshot_ops", None
+        )
         self._deltanet_snapshot_ops = (
             getattr(scheduler_output, "deltanet_snapshot_ops", None) or {}
         )
@@ -8056,6 +8197,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 if req_id in index
             }
 
+        # Positions are still on CPU, including any padding and async re-prep.
+        # The decode graph only subtracts rejected tokens from these positions.
+        max_position_cpu = int(positions.max()) if positions.numel() else 0
+
         # Wrap with set_forward_context for DI support
         with (
             set_forward_context(
@@ -8107,6 +8252,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             aux_hidden_states,
             input_ids,
             attn_metadata,
+            max_position_cpu=max_position_cpu,
         )
 
         self.kv_connector_output = kv_connector_output
@@ -8155,6 +8301,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             aux_hidden_states,
             input_ids,
             attn_metadata,
+            max_position_cpu,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
@@ -8195,7 +8342,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # non-spec decode). None here triggers a CPU fallback in
         # ``_propose_draft_token_ids`` for the non-on-device-sampling path.
         raw_sampled_token_ids: torch.Tensor | None = None
-        if self.on_device_sampling:
+        if self.is_mtp_spec and not self.on_device_sampling:
+            raw_sampled_token_ids = sampler_output.sampled_token_ids
+        elif self.on_device_sampling:
             sampled = sampler_output.sampled_token_ids
             if isinstance(sampled, torch.Tensor):
                 raw_sampled_token_ids = sampled
@@ -8311,7 +8460,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # If spec decode enabled, log acceptance stats and propose draft tokens.
         # aux_hidden_states is None when eagle3 is not active.
         if self.is_spec_decode and aux_hidden_states is not None:
-            max_position = positions.max().item() if positions.numel() > 0 else 0
+            max_position = (
+                max_position_cpu
+                if max_position_cpu is not None
+                else (positions.max().item() if positions.numel() > 0 else 0)
+            )
             num_spec_tokens = self.drafter.num_speculative_tokens
             # Stop proposing early enough that the scheduler never trims
             # draft tokens. After this step's verification with full acceptance,
@@ -8344,7 +8497,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # the verify→propose loop with the correctly-warmed NEFFs.
             num_reqs = self.input_batch.num_reqs
             skip_propose = max_position >= spec_decode_limit or (
-                spec_decode_metadata is None
+                not self.is_mtp_spec
+                and spec_decode_metadata is None
                 and input_ids.shape[0]
                 <= get_decode_padded_batch_size(
                     num_reqs,
@@ -8462,6 +8616,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 scheduler_output,
             )
 
+        ops = getattr(scheduler_output, "decode_snapshot_ops", None)
+        if ops:
+            output.decode_snapshot_starts = self._capture_decode_snapshots(
+                ops, output.sampled_token_ids
+            )
+            if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+                from vllm_neuron.parallel.neuron_parallel_state import tp_barrier
+
+                tp_barrier()
         logger.debug("=== Completed NeuronModelRunner.execute_model ===")
 
         if not self.use_async_scheduling:
@@ -9488,10 +9651,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         """
         if getattr(self, "_deltanet_state_slots", None) is None:
             return {}
+        slot_factory = torch.arange if getattr(self, "is_mtp_spec", False) else torch.zeros
         return {
-            "batch_slot_indices": torch.zeros(
-                num_slot_rows, dtype=torch.long, device=device
-            ),
+            "batch_slot_indices": slot_factory(num_slot_rows, dtype=torch.long, device=device),
             "deltanet_padding_mask": torch.ones(
                 num_tokens, dtype=torch.bfloat16, device=device
             ),
@@ -9551,8 +9713,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             One row index for each batch row, as an int64 tensor on the device.
 
         Raises:
-            ValueError: A prefill step carries more than one request, or
-                speculative decoding is active.
+            ValueError: A prefill step carries more than one request, or a
+                speculative method other than MTP is active.
 
         Example:
             Two requests hold row 0 and row 1, and the decode batch pads to a
@@ -9574,32 +9736,99 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
             slots = self._deltanet_state_slots.slots_for_batch(req_ids, 1)
         else:
-            if spec_decode_metadata is not None:
-                raise ValueError(
-                    "Speculative decoding does not support a DeltaNet model. A "
-                    "decode step then carries more than one token for each "
-                    "request, and one state row holds one token boundary only. "
-                    "Serve this model without a speculative config."
+            if getattr(self, "is_mtp_spec", False):
+                if spec_decode_metadata is not None:
+                    num_batch_rows = spec_decode_metadata.bonus_logits_indices.shape[0]
+                slots = self._deltanet_state_slots.slots_for(req_ids)
+                scratch = self._deltanet_state_slots.num_slots
+                slots.extend(range(scratch, scratch + num_batch_rows - len(slots)))
+            else:
+                if spec_decode_metadata is not None:
+                    raise ValueError(
+                        "Speculative decoding on a DeltaNet model supports only "
+                        "the MTP method. Other methods carry more than one token "
+                        "for each request in a decode step, and one state row "
+                        "holds one token boundary only."
+                    )
+                slots = self._deltanet_state_slots.slots_for_batch(
+                    req_ids, num_batch_rows
                 )
-            slots = self._deltanet_state_slots.slots_for_batch(req_ids, num_batch_rows)
         return torch.tensor(slots, dtype=torch.long, device=self.device)
 
+    def _initialize_decode_snapshot_copy(self):
+        copy = self.model.save_decode_deltanet_snapshot
+        if not envs.VLLM_NEURON_CPU_MODE:
+            # Restoring this helper's Dynamo guards can rebuild a meta tensor
+            # with a missing dtype. Use the native NEFF cache for the copy.
+            no_package = torch._dynamo.config.patch(caching_precompile=False)
+            with no_package:
+                copy = torch.compile(
+                    copy,
+                    backend=envs.get_compile_backend_name(),
+                    options=dict(self.compile_options),
+                    dynamic=False,
+                    fullgraph=True,
+                )
+            # Dynamo traces lazily when the compiled callable runs.
+            copy = no_package(copy)
+        self._decode_snapshot_copy = copy
+
+    def _copy_decode_snapshot(self, slot, column, row):
+        if self._decode_snapshot_copy is None:
+            self._initialize_decode_snapshot_copy()
+        indices = [
+            torch.tensor([idx], dtype=torch.long, device=self.device)
+            for idx in (slot, column, row)
+        ]
+        self._decode_snapshot_copy(*indices)[0].cpu()
+
+    def _decode_snapshot_positions(self, kwargs):
+        # Use the same positions and previous sampler future that went into
+        # the target graph, including its batch reorder and dummy rows.
+        slots = kwargs["batch_slot_indices"]
+        first = kwargs["positions"].cpu().reshape(slots.numel(), -1)[:, 0]
+        if "prev_sampled_token_ids" in kwargs:
+            # In steady state this is the same Neuron future the previous
+            # step's async reply thread is reading in get_output(). NRT replaces
+            # the registered completion fd on a second Await for the same seq.
+            pending = self.async_execution_buffer.get("async_output")
+            with pending._lock if pending is not None else nullcontext():
+                previous = kwargs["prev_sampled_token_ids"].cpu()
+            drafts = kwargs["prev_num_draft_tokens"].cpu()
+            valid = (previous != -1) & (previous < self.input_batch.vocab_size)
+            first = first - (1 + drafts - valid.sum(dim=1))
+        return {
+            rid: int(first[self.input_batch.req_id_to_index[rid]])
+            for rid in self._decode_snapshot_ops
+        }
+
+    def _capture_decode_snapshots(self, ops, samples):
+        # Runs inside sample_tokens on the worker submit thread. A subsequent
+        # execute_model cannot overwrite any slot until the copy has completed.
+        if isinstance(samples, torch.Tensor):
+            if samples.ndim == 1:
+                samples = samples.cpu()[:, None]
+            samples = self._parse_rejection_sampling_output(
+                samples, self.input_batch.vocab_size
+            )
+        copied = {}
+        for rid, start in self._decode_snapshot_starts.items():
+            point, row, _ = ops[rid]
+            column = point - start - 1
+            if 0 <= column < len(samples[self.input_batch.req_id_to_index[rid]]):
+                (slot,) = self._deltanet_state_slots.slots_for([rid])
+                self._copy_decode_snapshot(slot, column, row)
+                copied[rid] = start
+        return copied
+
     def _build_deltanet_snapshot_rows(self) -> torch.Tensor:
-        """Return ``[restore_row, save_row]`` of the DeltaNet snapshots of a prefill.
-
-        The scheduler gives the rows in ``SchedulerOutput.deltanet_snapshot_ops``.
-        Row 0 means "none": the step reads the state row of its request, and it
-        writes its final state to the scratch row.
-
-        Returns:
-            An int64 tensor of 2 values on the device.
-
-        Example:
-            >>> # runner._deltanet_snapshot_ops = {"req-0": (3, 0)}
-            >>> # runner._build_deltanet_snapshot_rows()  # tensor([3, 0])
-        """
+        """Return the row IDs and, for the in-graph ABI, the local snapshot length."""
         req_ids = self.input_batch.req_ids[: self.input_batch.num_reqs]
         ops = getattr(self, "_deltanet_snapshot_ops", None) or {}
+        if envs.VLLM_NEURON_BACKEND_DELTANET_IN_GRAPH_SNAPSHOT:
+            default = (0, 0, 128)
+            rows = ops.get(req_ids[0], default) if req_ids else default
+            return torch.tensor(rows, dtype=torch.int32, device=self.device)
         restore_row, save_row = ops.get(req_ids[0], (0, 0)) if req_ids else (0, 0)
         return torch.tensor(
             [restore_row, save_row], dtype=torch.long, device=self.device
@@ -9648,7 +9877,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         input_ids = input_ids.to(self.device)
         positions = positions.to(self.device)
         logits_indices = logits_indices.to(self.device)
-        if spec_decode_metadata is not None:
+        if spec_decode_metadata is not None and (
+            self.on_device_sampling or not getattr(self, "is_mtp_spec", False)
+        ):
             spec_decode_metadata.cu_num_draft_tokens = (
                 spec_decode_metadata.cu_num_draft_tokens.to(self.device)
             )
@@ -9846,8 +10077,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 if is_plain_decode:
                     with self._plain_decode_forward() as forward_model:
                         model_output = forward_model(**model_kwargs)
+                elif _first_am is not None and not is_decode_step:
+                    with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+                        model_output = self.model(**model_kwargs)
                 else:
                     model_output = self.model(**model_kwargs)
+        if getattr(self, "_decode_snapshot_ops", None):
+            self._decode_snapshot_starts = {}
+            if is_decode_step:
+                self._decode_snapshot_starts = self._decode_snapshot_positions(
+                    model_kwargs
+                )
         if self._tensor_replacer is not None:
             set_active_context(None)
 
@@ -11530,10 +11770,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         assert aux_hidden_states is not None
 
         async_spec_kwargs = {}
-        if self._model_is_async_spec_decoded() and spec_decode_metadata is not None:
+        mtp_decode = getattr(self, "is_mtp_spec", False) and self._is_decode_shaped(
+            attn_metadata
+        )
+        if self._model_is_async_spec_decoded() and (
+            spec_decode_metadata is not None or mtp_decode
+        ):
             async_spec_kwargs = self._build_async_spec_kwargs(
                 spec_decode_metadata,
                 num_total_tokens=input_ids.shape[0],
+                num_reqs_padded=last_token_indices.shape[0],
             )
 
         # Per-request count of drafts proposed in the current step, as a
@@ -11707,37 +11953,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         return cache_dtype == torch.float8_e4m3fn
 
     def _is_non_packed_fp8_kv(self) -> bool:
-        """Whether the KV cache is FP8 in a layout segmented prefill cannot read.
+        """Whether non-packed FP8 prevents segmented prefill for this model."""
+        from vllm_neuron.functional.attention.attention_segmented_cte import (
+            unsupported_non_packed_fp8_kv,
+        )
 
-        ``attention_segmented_cte`` can only read an FP8 K cache in the packed
-        (5-D swizzled) layout; a standard 4-D FP8 cache makes its
-        ``load_kv_cache`` assert (see
-        :func:`~vllm_neuron.utils.dtype_utils.validate_fp8_segmented_supported`).
-        Used to decide whether segmented prefill may be defaulted on, so such a
-        config keeps full prefill instead of failing at warmup.
-
-        Resolved from server config only -- ``cache_config.cache_dtype`` and
-        ``neuron_config.fp8_packed_kv`` -- because this runs in ``__init__``,
-        before ``bind_kv_cache`` sets each layer's ``fp8_packed``.
-
-        Only the dtype *string* is inspected, deliberately: this runs well
-        before KV-cache allocation validates ``cache_dtype`` for real, so an
-        unrecognized value must not raise here. Resolving it through
-        ``kv_cache_dtype_str_to_dtype`` would turn a clear downstream error
-        into a confusing one during bucket setup. ``"auto"`` is not FP8 (it
-        follows the model dtype), so it correctly falls through to False.
-
-        Returns:
-            True when the KV cache is FP8 and the packed layout is not enabled.
-
-        Example:
-            >>> # --kv-cache-dtype fp8_e4m3 without fp8_packed_kv
-            >>> runner._is_non_packed_fp8_kv()
-            True
-        """
-        cache_dtype = self.vllm_config.cache_config.cache_dtype
-        kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
-        return kv_is_fp8 and not self.neuron_config.fp8_packed_kv
+        return unsupported_non_packed_fp8_kv(
+            getattr(self.vllm_config, "model_config", None),
+            self.vllm_config.cache_config.cache_dtype,
+            self.neuron_config.fp8_packed_kv,
+        )
 
     @staticmethod
     def _k_cache_alloc_shape(
@@ -12032,6 +12257,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             assert self.drafter.model is not None
             self.drafter.model.bind_kv_cache(kv_caches)
             self.drafter.validate_same_kv_cache_group(kv_cache_config)
+            if self.is_mtp_spec:
+                self.drafter.model.alias_target_weights(self.model)
             if isinstance(self.drafter, DFlashProposer):
                 self.drafter.alias_target_weights(target_model=self.model)
 

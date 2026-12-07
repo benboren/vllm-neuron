@@ -1658,6 +1658,8 @@ class AttnTileParams(nl.NKIObject):
     )
 
     # Tile counts per section
+    large_tile_size: int = _LARGE_TILE_SZ
+    k_tiles_per_large_tile: int = _NUM_K_TILES_IN_LARGE_TILE
     num_large_tiles_per_section: int = None
     num_k_tiles_per_section: int = None
     num_v_tiles_per_section: int = None
@@ -1689,6 +1691,7 @@ class AttnTileParams(nl.NKIObject):
 def _compute_tile_parameters(
     ac: AttnConfig,
     is_seqlen_sharded: bool,
+    pipeline_tile: int = _LARGE_TILE_SZ,
 ) -> AttnTileParams:
     """
     Compute all tile and partition parameters for attention computation.
@@ -1701,6 +1704,8 @@ def _compute_tile_parameters(
       AttnTileParams: Complete tile parameter configuration
     """
     atp = AttnTileParams()
+    atp.large_tile_size = pipeline_tile
+    atp.k_tiles_per_large_tile = pipeline_tile // _K_TILE_SZ
 
     # Validate scale parameter for special modes
     if ac.use_swa or ac.is_prefix_caching or ac.use_cp or ac.has_kv_used_len:
@@ -1869,13 +1874,13 @@ def _compute_tile_parameters(
         )
 
     # Tile counts per section
-    atp.num_large_tiles_per_section = div_ceil(atp.section_len, _LARGE_TILE_SZ)
+    atp.num_large_tiles_per_section = div_ceil(atp.section_len, atp.large_tile_size)
     atp.num_k_tiles_per_section = div_ceil(atp.section_len, _K_TILE_SZ)
     atp.num_v_tiles_per_section = div_ceil(atp.section_len, _V_TILE_SZ)
 
     # K/V tile sizes for exp and transpose/MM2
     atp.exp_inst_elems = _EXP_TILE_SZ
-    atp.num_exp_insts_per_large_tile = _LARGE_TILE_SZ // atp.exp_inst_elems
+    atp.num_exp_insts_per_large_tile = atp.large_tile_size // atp.exp_inst_elems
     atp.num_tps_in_mm2_grp = _K_TILE_SZ // atp.sb_p  # 512 // 128 = 4
     atp.mm2_grp_sz = _K_TILE_SZ
 
@@ -2467,14 +2472,14 @@ def _allocate_attention_buffers(
         )
 
     bufs.mm1_masked = allocator.alloc_sbuf_tensor(
-        shape=(atp.sb_p, _LARGE_TILE_SZ),
+        shape=(atp.sb_p, atp.large_tile_size),
         dtype=nl.float32,
         block_dim=[atp.num_grps, atp.num_large_tiles_per_section],
         num_free_tiles=[2, atp.num_large_tiles_per_section],
     )
 
     bufs.exp_sb = allocator.alloc_sbuf_tensor(
-        shape=(atp.sb_p, _LARGE_TILE_SZ),
+        shape=(atp.sb_p, atp.large_tile_size),
         dtype=nl.bfloat16,
         block_dim=[atp.num_grps, atp.num_large_tiles_per_section],
         num_free_tiles=(
@@ -3403,7 +3408,7 @@ def _exp_tile_selection(
     """
     seqlen_offset = (
         sp.section_offset
-        + large_tile_idx * _LARGE_TILE_SZ
+        + large_tile_idx * atp.large_tile_size
         + exp_tile_idx * atp.exp_inst_elems
     )
     tile_info = _classify_and_mask_tile(
@@ -3534,7 +3539,7 @@ def _exp_impl(
                     ),
                     src=bufs.exp_sb[grp_i][large_tile_idx].ap(
                         [
-                            [_LARGE_TILE_SZ, num_p],
+                            [atp.large_tile_size, num_p],
                             [1, 1],
                             [atp.sb_p, num_f_outer],
                             [1, atp.sb_p],
@@ -3557,7 +3562,7 @@ def _exp_impl(
                     ),
                     src=bufs.exp_sb[grp_i][large_tile_idx].ap(
                         [
-                            [_LARGE_TILE_SZ, num_p],
+                            [atp.large_tile_size, num_p],
                             [1, 1],
                             [atp.sb_p, 1],
                             [1, num_f_inner],
@@ -4084,7 +4089,7 @@ def _k_tile_selection(
     q_seqlen_offset = qkmax_grp * atp.sb_p
     # Resolve the tile's absolute key position: index within the large tile -> within the section ->
     # global K-tile index (context-parallel uses kv_section_idx) -> key offset.
-    k_tile_idx_in_section = large_tile_idx * _NUM_K_TILES_IN_LARGE_TILE + k_tile_idx
+    k_tile_idx_in_section = large_tile_idx * atp.k_tiles_per_large_tile + k_tile_idx
     kv_section_idx = (
         sp.kv_section_idx if sp.kv_section_idx is not None else sp.section_idx
     )
@@ -4124,7 +4129,7 @@ def _row_max_chain_endpoints(k_tile_selections, ac: AttnConfig):
     first_tile = None
     last_tile = None
     num_executed = 0
-    for k_tile_idx in range(_NUM_K_TILES_IN_LARGE_TILE):
+    for k_tile_idx in range(len(k_tile_selections)):
         tile_info, should_process = k_tile_selections[k_tile_idx]
         if should_process:
             num_executed = num_executed + 1
@@ -4165,7 +4170,7 @@ def _qk_and_max_large_tile_impl(
     # perform matmul and masking in 512 (_K_TILE_SZ) tile increment on the seqlen dimension
     # Compute each k-tile's selection once, shared by _row_max_chain_endpoints and the loop below.
     k_tile_selections = []
-    for k_tile_idx in range(_NUM_K_TILES_IN_LARGE_TILE):
+    for k_tile_idx in range(atp.k_tiles_per_large_tile):
         k_tile_selections.append(
             _k_tile_selection(qkmax_grp, large_tile_idx, k_tile_idx, ac, atp, sp)
         )
@@ -4174,7 +4179,7 @@ def _qk_and_max_large_tile_impl(
     row_max_first_tile, row_max_last_tile = _row_max_chain_endpoints(
         k_tile_selections, ac
     ) or (None, None)
-    for k_tile_idx in range(_NUM_K_TILES_IN_LARGE_TILE):
+    for k_tile_idx in range(atp.k_tiles_per_large_tile):
         tile, should_process = k_tile_selections[k_tile_idx]
 
         if not should_process:
@@ -4189,7 +4194,7 @@ def _qk_and_max_large_tile_impl(
         mm1_masked_tile = bufs.mm1_masked[qkmax_grp][large_tile_idx]
         mm1_partial_max_tile = bufs.mm1_partial_max[qkmax_grp]
 
-        k_tile_idx_in_section = large_tile_idx * _NUM_K_TILES_IN_LARGE_TILE + k_tile_idx
+        k_tile_idx_in_section = large_tile_idx * atp.k_tiles_per_large_tile + k_tile_idx
         num_f = min(tile.num_valid_k, _K_TILE_SZ)
 
         # Step 1: Load position bias into PSUM before matmul (if present)
@@ -4484,7 +4489,7 @@ def _pv_large_tile_impl(
     """Perform MM2 (P@V) matmul for the Q grp and large (2048) V tile."""
 
     q_seqlen_offset = pv_grp * atp.sb_p
-    num_mm2_grps_in_large_tile = _LARGE_TILE_SZ // atp.mm2_grp_sz
+    num_mm2_grps_in_large_tile = atp.large_tile_size // atp.mm2_grp_sz
     num_mm2_per_grp = atp.mm2_grp_sz // _V_TILE_SZ
     num_mm2_per_large_tile = num_mm2_per_grp * num_mm2_grps_in_large_tile
 
@@ -4497,7 +4502,7 @@ def _pv_large_tile_impl(
         True,
         atp.seqlen_k_active_updated,
         ac.seqlen_k_prior,
-        sp.section_offset + large_tile_idx * _LARGE_TILE_SZ,
+        sp.section_offset + large_tile_idx * atp.large_tile_size,
         None,
     )
     k_seqlen_mask = k_start_pos_first < seqlen_k_first
@@ -4510,7 +4515,7 @@ def _pv_large_tile_impl(
     )
     if ac.use_swa and atp.is_causal and not is_prior_tile_first:
         loop_reduce_sel = loop_reduce_sel and _has_any_compute_swa(
-            pv_grp, k_start_pos_first, _LARGE_TILE_SZ, ac
+            pv_grp, k_start_pos_first, atp.large_tile_size, ac
         )
 
     # Loop over d-tiles as outermost to avoid PSUM bank conflicts (all d-tiles share same bank)
@@ -4531,7 +4536,7 @@ def _pv_large_tile_impl(
                 atp.seqlen_k_active_updated,
                 ac.seqlen_k_prior,
                 sp.section_offset
-                + large_tile_idx * _LARGE_TILE_SZ
+                + large_tile_idx * atp.large_tile_size
                 + mm2_grp_i * atp.mm2_grp_sz,
                 None,
             )

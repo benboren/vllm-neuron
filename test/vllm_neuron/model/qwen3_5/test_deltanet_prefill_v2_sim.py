@@ -34,7 +34,11 @@ from libtorch_neuronx_lite.nki.nki_cpu_sim import simulate_nki_kernel  # noqa: E
 from vllm_neuron.model.qwen3_5 import model_bf16 as m  # noqa: E402
 from vllm_neuron.model.qwen3_5.config import Qwen3_5Config  # noqa: E402
 from vllm_neuron.nki.deltanet.fused import deltanet_fused_chunked_fwd_multihead  # noqa: E402
-from vllm_neuron.nki.deltanet.fused_v2 import deltanet_prefill_v2, make_v2_constants  # noqa: E402
+from vllm_neuron.nki.deltanet.fused_v2 import (
+    deltanet_prefill_v2,
+    deltanet_prefill_v2_with_snap,
+    make_v2_constants,
+)  # noqa: E402
 
 REGIMES = ("random", "gscale12", "parallel", "zerotail")
 NUM_KH = 2
@@ -145,7 +149,11 @@ def _run_v2(q, k, v, g, beta, state0, grid, repeat_qk=False, **options):
         q = q.repeat_interleave(GROUP, 0)
         k = k.repeat_interleave(GROUP, 0)
     return simulate_nki_kernel(
-        _raw(deltanet_prefill_v2),
+        _raw(
+            deltanet_prefill_v2_with_snap
+            if "snap_chunk_idx" in options
+            else deltanet_prefill_v2
+        ),
         grid,
         dict(
             query=q.contiguous(),
@@ -702,3 +710,39 @@ def test_batched_decode_kernel_accepts_other_norm_eps(monkeypatch):
     config.rms_norm_eps = 1e-5
     layer = m.Qwen3_5DeltaNet(config, layer_idx=0)
     assert layer._dn_decode_kernel == "batched"
+
+
+@pytest.mark.parametrize("idx", range(4))
+@pytest.mark.parametrize("formulation", ("fused", "v1math"))
+def test_snapshot_matches_prefix(idx, formulation, monkeypatch):
+    monkeypatch.setitem(globals(), "SEQ", 512)
+    args = _inputs("random")
+    dtype = "bf16" if formulation == "fused" else "fp32"
+    options = dict(formulation=formulation, gemm_dtype=dtype, inverse_dtype=dtype)
+    _, _, snap = _run_v2(
+        *args, 2, snap_chunk_idx=torch.tensor([[idx]], dtype=torch.int32), **options
+    )
+    prefix = [x[:, : (idx + 1) * 128] for x in args[:-1]]
+    _, expected = _run_v2(*prefix, args[-1], 2, **options)
+    assert _max_err(snap, expected) < 1e-5
+
+
+def test_model_wrapper_snapshot(monkeypatch):
+    layer = _layer(monkeypatch)
+    q, k, v, g, beta, state = _inputs("random")
+    qkv = [x.transpose(0, 1).unsqueeze(0) for x in (q, k, v)]
+    gates = [x[..., 0].unsqueeze(0) for x in (g, beta)]
+    args = (*qkv, *gates, state.unsqueeze(0))
+    output, final, snapshot = layer._nki_chunked_forward_v2(
+        *args, snap_len=torch.tensor(128)
+    )
+    ref_output, ref_final = layer._nki_chunked_forward_v2(*args)
+    _, prefix = layer._nki_chunked_forward_v2(
+        *(x[:, :128] for x in qkv), *(x[:, :, :128] for x in gates), state.unsqueeze(0)
+    )
+    for actual, expected in (
+        (output, ref_output),
+        (final, ref_final),
+        (snapshot, prefix),
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)

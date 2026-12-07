@@ -108,7 +108,8 @@ def rejection_sampler(
 
     device = target_token_ids.device
     max_spec_len = spec_decode_metadata.max_spec_len
-    draft_ids = spec_decode_metadata.draft_token_ids
+    target_token_ids = target_token_ids.to(torch.int32)
+    draft_ids = spec_decode_metadata.draft_token_ids.to(torch.int32)
     cu = spec_decode_metadata.cu_num_draft_tokens
     batch_size = cu.shape[0]
 

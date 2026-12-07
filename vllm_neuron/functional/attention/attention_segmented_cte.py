@@ -9,6 +9,7 @@ from torch import Tensor
 from torch._subclasses.fake_tensor import FakeTensor
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron import envs
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
@@ -185,6 +186,21 @@ _MAX_HEAD_DIM = 128
 _MAX_WIDE_HEAD_DIM = 256
 
 
+def unsupported_non_packed_fp8_kv(model_config, cache_dtype, packed: bool) -> bool:
+    """Whether segmented prefill lacks a kernel for this FP8 cache layout."""
+    if packed or not isinstance(cache_dtype, str) or not cache_dtype.startswith("fp8"):
+        return False
+    head_dim = getattr(getattr(model_config, "hf_text_config", None), "head_dim", None)
+    if not isinstance(head_dim, int):
+        get_head_size = getattr(model_config, "get_head_size", None)
+        head_dim = get_head_size() if callable(get_head_size) else None
+    return not (
+        cache_dtype in ("fp8", "fp8_e4m3")
+        and isinstance(head_dim, int)
+        and _MAX_HEAD_DIM < head_dim <= _MAX_WIDE_HEAD_DIM
+    )
+
+
 def _decode_packed_to_unpacked(k_cache: Tensor) -> Tensor:
     """Un-swizzle the decode-packed 5D per-head K cache to standard block layout.
 
@@ -328,6 +344,8 @@ def _torch_segmented_attention_impl(
     tp_out: bool = False,
     sliding_window: Optional[int] = None,
     sink: Optional[Tensor] = None,
+    k_scale: Optional[Tensor] = None,
+    v_scale: Optional[Tensor] = None,
 ) -> Tensor:
     """
     Pure PyTorch fallback for segmented attention (CPU mode).
@@ -381,9 +399,14 @@ def _torch_segmented_attention_impl(
     bt = block_tables[0]  # [max_blocks_per_seq]
     bt_clamped = bt.clamp_min(0).to(torch.int64)
 
-    # k_cache[bt_clamped]: [max_blocks_per_seq, num_kv_heads, block_size, D]
-    k_blocks = k_cache[bt_clamped]
-    v_blocks = v_cache[bt_clamped]
+    # CPU advanced indexing supports byte storage for E4M3 cache blocks.
+    def gather(cache):
+        if cache.dtype == torch.float8_e4m3fn:
+            return cache.view(torch.uint8)[bt_clamped].view(cache.dtype).to(q.dtype)
+        return cache[bt_clamped]
+
+    k_blocks = gather(k_cache)
+    v_blocks = gather(v_cache)
 
     # Flatten blocks into a continuous sequence: [num_kv_heads, padded_kv_len, D]
     k_seq = k_blocks.permute(1, 0, 2, 3).reshape(num_kv_heads, padded_kv_len, D)
@@ -414,7 +437,11 @@ def _torch_segmented_attention_impl(
 
     q_f = q.float()
     k_seq_f = k_seq.float()
+    if k_scale is not None:
+        k_seq_f = _dequantize_cache(k_seq, k_scale)
     v_seq_f = v_seq.float()
+    if v_scale is not None:
+        v_seq_f = _dequantize_cache(v_seq, v_scale)
 
     scores = torch.bmm(q_f, k_seq_f.transpose(1, 2)) * scale
 
@@ -1025,9 +1052,7 @@ def segmented_attention(
             scale = 1.0 / (d_head**0.5)
         # The CPU fallback gathers from a standard-layout cache, so un-swizzle
         # the 5D per-head packed K cache to [nb, kv_heads, block_size, head_dim]
-        # first. K-scale dequant is fused into the softmax scale by the caller
-        # (matching the on-device path), so the fallback consumes scales the
-        # same way regardless of packing.
+        # first.
         if fp8_packed:
             k_cache = _decode_packed_to_unpacked(k_cache)
         return _torch_segmented_attention_impl(
@@ -1043,6 +1068,8 @@ def segmented_attention(
             tp_out=tp_out,
             sliding_window=sliding_window,
             sink=sink,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     # Kernel constraints are checked in `_can_use_segmented_kernel` above, which
@@ -1109,3 +1136,33 @@ def segmented_attention(
     )
 
     return result
+
+from vllm_neuron.functional.vendored_kernels.attention_segmented_cte.compact_prefill import (
+    compact_prefill as _compact_prefill,
+)
+
+_wrapped_compact_prefill = wrap_nki(nki.jit()(_compact_prefill))
+
+
+def supports_compact_prefill(q, k_cache, v_cache, table, block_size, segment_size):
+    return (
+        (q.shape == (6, 4096, 256) or (
+            q.shape == (6, 8192, 256) and segment_size == 8192
+            and envs.VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL_8192
+        ))
+        and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
+        and k_cache.shape == v_cache.shape
+        and k_cache.shape[1:] == (1, 64, 256)
+        and table.shape[0] == 1
+        and block_size == 64
+        and segment_size in (4096, 8192)
+        and can_run_kernel(q)
+    )
+
+
+def compact_segmented_attention(
+    q, *, k_cache, v_cache, block_tables, prior_tokens, block_size,
+    kv_segment_size, scale, tp_q, tp_out,
+):
+    """Qwen target prefill. The compiled kernel returns [heads, dim, tokens]."""
+    return _wrapped_compact_prefill[2](q * scale, k_cache, v_cache, block_tables, prior_tokens)

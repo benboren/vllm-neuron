@@ -183,8 +183,8 @@ def load_kv_cache(
             - fp8_packed=True: (num_blocks_total, num_kv_head, block_size // 2, head_dim, 2) fp8
         v_cache: V cache in HBM with shape (num_blocks_total, num_kv_head, block_size, head_dim).
         block_tables: Block table tensor with shape (batch_size, max_blocks_per_seq)
-        k_sbuf: K SBUF tiles to load into (dtype must match k_cache.dtype)
-        v_sbuf: V SBUF tiles to load into (dtype must match v_cache.dtype)
+        k_sbuf: K SBUF tiles to load into
+        v_sbuf: V SBUF tiles to load into
         b_i: Current sequence index in batch
         h_i: Current KV head index
         block_table_offset: SBUF tensor (1, 1) indicating the block offset for the current segment
@@ -210,9 +210,13 @@ def load_kv_cache(
 
     k_needs_cast = k_cache.dtype != k_sbuf[0][0].dtype
     v_needs_cast = v_cache.dtype != v_sbuf[0][0].dtype
+    _fp8_e4m3_dtypes = (nl.float8_e4m3, nl.float8_e4m3fn)
     kernel_assert(
-        not (k_needs_cast or v_needs_cast) or k_pre_transposed or fp8_packed,
-        "FP8 KV cache (dtype mismatch) requires k_pre_transposed=True",
+        not (k_needs_cast or v_needs_cast)
+        or k_pre_transposed
+        or fp8_packed
+        or (k_cache.dtype in _fp8_e4m3_dtypes and v_cache.dtype in _fp8_e4m3_dtypes),
+        "Standard-layout KV widening requires E4M3 caches",
     )
 
     # Store the original sbuf address
@@ -509,8 +513,11 @@ def load_kv_cache(
             # head_dim must be a multiple of 128 (observed 87.9% rel diff with
             # head_dim=64). Fall back to the per-block dma_copy + nc_transpose
             # path otherwise.
-            use_dma_transpose = (head_dim % d_tile_size_k == 0) and (
-                chunk_num_blocks % 16 == 0
+            use_dma_transpose = (
+                not k_needs_cast
+                and k_cache.dtype not in _fp8_e4m3_dtypes
+                and head_dim % d_tile_size_k == 0
+                and chunk_num_blocks % 16 == 0
             )
 
             if use_dma_transpose:
@@ -596,12 +603,19 @@ def load_kv_cache(
                 # For d>128, loads per d-tile chunk and writes to 2D k_sbuf.
                 k_sbuf_no_tp = allocator.alloc_sbuf_tensor(
                     shape=(block_size, d_tile_size_k),
-                    dtype=k_cache.dtype,
+                    dtype=k_sbuf[0][0].dtype,
                     align_to=32,
                 )
+                k_load = k_sbuf_no_tp
+                if k_needs_cast:
+                    k_load = allocator.alloc_sbuf_tensor(
+                        shape=(block_size, d_tile_size_k),
+                        dtype=k_cache.dtype,
+                        align_to=32,
+                    )
                 k_psum_transposed = nl.ndarray(
                     (d_tile_size_k, block_size),
-                    dtype=k_cache.dtype,
+                    dtype=k_sbuf[0][0].dtype,
                     buffer=nl.psum,
                     address=(0, 0),
                 )
@@ -613,7 +627,7 @@ def load_kv_cache(
                     for d_idx in range(num_d_tiles_k):
                         d_offset = d_idx * d_tile_size_k
                         nisa.dma_copy(
-                            dst=k_sbuf_no_tp,
+                            dst=k_load,
                             src=k_cache.ap(
                                 pattern=[[head_dim, block_size], [1, d_tile_size_k]],
                                 offset=h_i * block_size * head_dim + d_offset,
@@ -625,6 +639,8 @@ def load_kv_cache(
                             dge_mode=nisa.dge_mode.hwdge,
                             oob_mode=nisa.oob_mode.skip,
                         )
+                        if k_needs_cast:
+                            nisa.tensor_copy(dst=k_sbuf_no_tp, src=k_load)
                         nisa.nc_transpose(dst=k_psum_transposed, data=k_sbuf_no_tp)
                         nisa.tensor_copy(
                             dst=k_sbuf[chunk_k_tile_start + i][d_idx].ap(
@@ -656,8 +672,8 @@ def load_kv_cache(
                                 dst=v_tmp,
                                 src=v_cache.ap(
                                     pattern=[
-                                        [d_tile_size_v, V_TILE_SIZE],
-                                        [1, head_dim],
+                                        [head_dim, V_TILE_SIZE],
+                                        [1, d_tile_size_v],
                                     ],
                                     offset=h_i * block_size * head_dim
                                     + j * V_TILE_SIZE * head_dim
@@ -736,8 +752,8 @@ def load_kv_cache(
                                 dst=v_tmp[:block_size, :d_tile_size_v],
                                 src=v_cache.ap(
                                     pattern=[
-                                        [d_tile_size_v, block_size],
-                                        [1, head_dim],
+                                        [head_dim, block_size],
+                                        [1, d_tile_size_v],
                                     ],
                                     offset=h_i * block_size * head_dim + d_offset,
                                     scalar_offset=block_table_idx_before_tp.ap(
@@ -977,8 +993,14 @@ def _attention_segmented_cte_swa_impl(
     num_v_tiles_active_swa = num_k_tiles_active_swa * (_K_TILE_SZ // _V_TILE_SZ)
     num_grps = math.ceil(seqlen_q / 128)
 
-    k_sbuf_dtype = k_cache.dtype
-    v_sbuf_dtype = v_cache.dtype
+    widen_fp8 = (
+        not fp8_packed
+        and not k_pre_transposed
+        and k_cache.dtype in (nl.float8_e4m3, nl.float8_e4m3fn)
+        and v_cache.dtype in (nl.float8_e4m3, nl.float8_e4m3fn)
+    )
+    k_sbuf_dtype = q.dtype if widen_fp8 else k_cache.dtype
+    v_sbuf_dtype = q.dtype if widen_fp8 else v_cache.dtype
     k_cache_sbuf = allocator.alloc_sbuf_tensor(
         shape=(d_tile_size_par_dim, _K_TILE_SZ),
         dtype=k_sbuf_dtype,
@@ -1999,10 +2021,14 @@ def attention_segmented_cte(
     # fused_segmented_attention_impl aliases k_prior_sbuf / v_prior_sbuf onto
     # these buffers via list slicing, saving ~48 KB per partition on the hot
     # non-KVP path.
-    # Allocate SBUF in the cache's native dtype so dma_copy loads directly
-    # without tensor_copy widening. nc_matmul accepts fp8 natively.
-    k_sbuf_dtype = k_cache.dtype
-    v_sbuf_dtype = v_cache.dtype
+    widen_fp8 = (
+        not fp8_packed
+        and not k_pre_transposed
+        and k_cache.dtype in (nl.float8_e4m3, nl.float8_e4m3fn)
+        and v_cache.dtype in (nl.float8_e4m3, nl.float8_e4m3fn)
+    )
+    k_sbuf_dtype = q.dtype if widen_fp8 else k_cache.dtype
+    v_sbuf_dtype = q.dtype if widen_fp8 else v_cache.dtype
     k_cache_sbuf = allocator.alloc_sbuf_tensor(
         shape=(d_tile_size_par_dim, _K_TILE_SZ),
         dtype=k_sbuf_dtype,

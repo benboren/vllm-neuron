@@ -30,6 +30,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.parallel_state import get_tp_group
 from transformers import PretrainedConfig
 
@@ -44,6 +45,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.dtype_utils import kv_cache_dtype_str_to_dtype
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
@@ -51,6 +53,8 @@ from vllm_neuron.utils.weight_loader import (
     set_weight_loader,
     sharding_weight_loader,
 )
+
+from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
 from .config import Qwen3_5Config
 
@@ -349,10 +353,13 @@ class Qwen3_5FullAttention(nn.Module):
         self.rotary_dim = config.rotary_dim  # 64
         self.dtype = config.torch_dtype
         self.hidden_size = config.hidden_size
+        self.speculative_kv = (
+            getattr(config.neuron_config, "num_speculative_tokens", 0) > 0
+        )
         self.num_attention_heads = config.num_attention_heads  # 24
         self.num_key_value_heads = config.num_key_value_heads  # 4
         self.scaling = config.head_dim**-0.5
-
+        self.compact_prefill_layers = config.num_hidden_layers if envs.VLLM_NEURON_ATTN_CTE_COMPACT_PREFILL else 0
         # >>> PARALLELISM: TP group setup <<<
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -407,6 +414,17 @@ class Qwen3_5FullAttention(nn.Module):
         # KV caches bound externally
         self.k_cache = None
         self.v_cache = None
+
+        config_context = get_current_vllm_config_or_none()
+        self.kv_cache_dtype = (
+            kv_cache_dtype_str_to_dtype(
+                config_context.cache_config.cache_dtype, config_context.model_config
+            )
+            if config_context is not None
+            else self.dtype
+        )
+        self.register_buffer("k_scale", None, persistent=False)
+        self.register_buffer("v_scale", None, persistent=False)
 
         # Resolve the decode kernel here, before tracing. forward_decode() reads
         # the attribute, because a read of the envs module in a traced function
@@ -472,6 +490,23 @@ class Qwen3_5FullAttention(nn.Module):
                 hidden_states, positions, position_embeddings, attn_metadata
             )
 
+    def _project_inputs(self, hidden_states):
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+            bias=None,
+        ).squeeze(0)
+
+        return qkv, hidden_states
+
+    def _project_gate(self, gate_input):
+        return torch.matmul(gate_input, self.gate_proj_weight)
+
+    def _project_output(self, output, is_prefill):
+        if is_prefill:
+            return NF.o_proj(output.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
+        return torch.matmul(output, self.o_proj_weight)
+
     def forward_prefill(
         self,
         hidden_states: torch.Tensor,
@@ -486,11 +521,7 @@ class Qwen3_5FullAttention(nn.Module):
         tokens, hidden = hidden_states.shape
 
         # QKV projection
-        qkv = NF.qkv_proj(
-            hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
-        ).squeeze(0)
+        qkv, gate_input = self._project_inputs(hidden_states)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
 
@@ -522,38 +553,28 @@ class Qwen3_5FullAttention(nn.Module):
         cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
-
-        k_flat = self._kv_for_cache(k.reshape(-1, self.head_dim).to(self.k_cache.dtype))
-        v_flat = self._kv_for_cache(v.reshape(-1, self.head_dim).to(self.v_cache.dtype))
-
-        head_indices_for_put = torch.arange(
-            self.num_key_value_heads_per_rank,
-            dtype=torch.long,
-            device=hidden_states.device,
-        ).repeat_interleave(slot_mapping.shape[0])
-        block_indices_for_put = block_indices.repeat(self.num_key_value_heads_per_rank)
-        position_indices_for_put = position_indices.repeat(
-            self.num_key_value_heads_per_rank
-        )
-
-        self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            k_flat,
-        )
-        self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            v_flat,
-        )
+        self._write_kv(k, v, slot_mapping, block_size)
 
         if kv_segment_size:
-            # Segmented (chunked) prefill. This chunk's Q must attend to every
-            # token of the request written so far, not only to this chunk. Read
-            # K/V back from the paged cache (the index_put_ above already stored
-            # this chunk); cached_seq_len is the token count of the earlier
-            # chunks. GQA head expansion happens inside segmented_attention.
-            attn_output = NF.segmented_attention(
+            attend = NF.segmented_attention
+            if self.layer_idx < self.compact_prefill_layers and NF.supports_compact_prefill(
+                q, self.k_cache, self.v_cache, block_table, block_size, kv_segment_size
+            ):
+                attend = NF.compact_segmented_attention
+            scale_args = {}
+            if self.k_cache.ndim == 5:
+                scale_args = {
+                    "fp8_packed": True,
+                    "k_scale": self.k_scale.float()
+                    .reciprocal()
+                    .expand(128, 1)
+                    .contiguous(),
+                    "v_scale": self.v_scale.float()
+                    .reciprocal()
+                    .expand(128, 1)
+                    .contiguous(),
+                }
+            attn_output = attend(
                 q,
                 k_cache=self.k_cache,
                 v_cache=self.v_cache,
@@ -564,6 +585,7 @@ class Qwen3_5FullAttention(nn.Module):
                 scale=self.scaling,
                 tp_q=True,
                 tp_out=True,
+                **scale_args,
             )  # [Nh, Dh, T]
         else:
             # Single-shot prefill: the chunk is the whole request.
@@ -586,8 +608,7 @@ class Qwen3_5FullAttention(nn.Module):
         # <-- MODEL-SPECIFIC: Output gate (sigmoid applied to gate projection of input)
         # attn_output from flash_attention with tp_out=True is [heads, head_dim, seq]
         if self.has_output_gate:
-            gate = torch.matmul(hidden_states, self.gate_proj_weight)
-            gate = torch.sigmoid(gate)
+            gate = torch.sigmoid(self._project_gate(gate_input))
             # gate is [seq, heads_per_rank * head_dim], reshape to [heads, head_dim, seq]
             num_heads = attn_output.shape[0]
             head_dim = attn_output.shape[1]
@@ -595,9 +616,7 @@ class Qwen3_5FullAttention(nn.Module):
             attn_output = attn_output * gate
 
         # Output projection
-        attn_output = attn_output.unsqueeze(0)
-        attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)
-        attn_output = attn_output.squeeze(0)
+        attn_output = self._project_output(attn_output, True)
 
         # >>> PARALLELISM: Reduce-scatter to SP layout <<<
         if self.world_size > 1:
@@ -630,11 +649,7 @@ class Qwen3_5FullAttention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
 
         # QKV projection
-        qkv = NF.qkv_proj(
-            hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
-        ).squeeze(0)
+        qkv, gate_input = self._project_inputs(hidden_states)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
 
@@ -657,38 +672,42 @@ class Qwen3_5FullAttention(nn.Module):
         q, k = apply_partial_rotary_pos_emb(q, k, cos, sin, self.rotary_dim)
 
         # KV cache update
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
-        num_tokens = slot_mapping.shape[0]
-
-        k_flat = self._kv_for_cache(k.reshape(-1, self.head_dim).to(self.k_cache.dtype))
-        v_flat = self._kv_for_cache(v.reshape(-1, self.head_dim).to(self.v_cache.dtype))
-
+        k_flat, v_flat = self._write_kv(k, v, slot_mapping, block_size)
         nkh = self.num_key_value_heads_per_rank
-        head_indices_for_put = torch.arange(
-            nkh, dtype=torch.long, device=hidden_states.device
-        ).repeat_interleave(num_tokens)
-        block_indices_for_put = block_indices.repeat(nkh)
-        position_indices_for_put = position_indices.repeat(nkh)
-
-        self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            k_flat,
-        )
-        self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            v_flat,
-        )
 
         if (
             getattr(self, "_attn_decode_kernel", "torch") == "tkg"
-            and S_decode == 1
+            and 1 <= S_decode <= 9
             and nkh == 1
+            # The verify kernel consumes unpacked KV without external scales.
+            and (
+                S_decode == 1
+                or (
+                    self.k_cache.ndim == 4
+                    and self.k_scale is None
+                    and self.v_scale is None
+                )
+            )
         ):
-            q_rows = q.reshape(
-                self.num_attention_heads_per_rank, B, self.head_dim
-            ).transpose(0, 1)
+            if S_decode == 1:
+                q_rows = q.reshape(
+                    self.num_attention_heads_per_rank, B, self.head_dim
+                ).transpose(0, 1)
+                active_pos = positions.reshape(B)
+            else:
+                q_rows = q.reshape(
+                    self.num_attention_heads_per_rank, B, S_decode, self.head_dim
+                ).permute(1, 0, 2, 3)
+                active_pos = positions.reshape(B, S_decode)
             if NF.can_use_attention_decode_block_kv(q_rows, self.k_cache):
+                if S_decode > 1:
+                    k_flat = k_flat.reshape(B, S_decode, self.head_dim)
+                    v_flat = v_flat.reshape(B, S_decode, self.head_dim)
+                allow_dyn = (
+                    S_decode > 1
+                    or B == 1
+                    or not self.speculative_kv
+                )
                 attn_output = NF.attention_decode_block_kv(
                     q_rows,
                     k_flat,
@@ -696,10 +715,13 @@ class Qwen3_5FullAttention(nn.Module):
                     self.k_cache,
                     self.v_cache,
                     block_table,
-                    positions.reshape(B),
+                    active_pos,
                     self.scaling,
+                    allow_dynamic_fa=allow_dyn,
                 )
-                return self._decode_output(hidden_states, attn_output)
+                if S_decode > 1:
+                    attn_output = attn_output.reshape(tokens, -1)
+                return self._decode_output(gate_input, attn_output)
 
         # Manual attention (no fused megakernel due to head_dim=256)
         # Gather KV from paged cache for this sequence
@@ -715,16 +737,25 @@ class Qwen3_5FullAttention(nn.Module):
         # _swap_adjacent_dims takes the reshape path when this rank holds 1 key
         # head. It then saves a copy of the full gathered cache.
         block_ids = block_table.clamp_min(0).reshape(-1)
+        k_blocks = self.k_cache[block_ids]
+        v_blocks = self.v_cache[block_ids]
+        if self.k_cache.dtype == torch.float8_e4m3fn:
+            if k_blocks.ndim == 5:
+                k_blocks = k_blocks.transpose(-1, -2)
+            if self.k_scale is not None:
+                k_blocks = (k_blocks.float() / self.k_scale).to(q.dtype)
+            else:
+                k_blocks = k_blocks.to(q.dtype)
+            if self.v_scale is not None:
+                v_blocks = (v_blocks.float() / self.v_scale).to(q.dtype)
+            else:
+                v_blocks = v_blocks.to(q.dtype)
         k_gathered = _swap_adjacent_dims(
-            self.k_cache[block_ids].reshape(
-                B, max_blocks, nkh, block_size, self.head_dim
-            )
+            k_blocks.reshape(B, max_blocks, nkh, block_size, self.head_dim)
         ).reshape(B, nkh, S_ctx, self.head_dim)
 
         v_gathered = _swap_adjacent_dims(
-            self.v_cache[block_ids].reshape(
-                B, max_blocks, nkh, block_size, self.head_dim
-            )
+            v_blocks.reshape(B, max_blocks, nkh, block_size, self.head_dim)
         ).reshape(B, nkh, S_ctx, self.head_dim)
 
         # Unwritten slots inside the gathered blocks can hold any bit pattern,
@@ -751,8 +782,10 @@ class Qwen3_5FullAttention(nn.Module):
             0
         )  # [1, S_ctx]
         # Valid if kv_position <= current_position (causal)
-        causal_mask = kv_positions <= pos[:, -1:]  # [B, S_ctx]
-        causal_mask = causal_mask.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, S_ctx]
+        if S_decode == 1:
+            causal_mask = (kv_positions <= pos[:, -1:]).unsqueeze(1).unsqueeze(2)
+        else:
+            causal_mask = (kv_positions[:, None, :] <= pos[:, :, None]).unsqueeze(1)
         attn_weights = attn_weights.masked_fill(~causal_mask, float("-inf"))
 
         attn_weights = torch.nn.functional.softmax(
@@ -764,26 +797,61 @@ class Qwen3_5FullAttention(nn.Module):
         # Reshape to [tokens, Nh*Dh]. A decode step takes the reshape path,
         # because it has one token. See _swap_adjacent_dims.
         attn_output = _swap_adjacent_dims(attn_output).reshape(tokens, -1)
-        return self._decode_output(hidden_states, attn_output)
+        return self._decode_output(gate_input, attn_output)
 
-    def _decode_output(
-        self, hidden_states: torch.Tensor, attn_output: torch.Tensor
-    ) -> torch.Tensor:
+    def _decode_output(self, gate_input, attn_output: torch.Tensor) -> torch.Tensor:
         """Apply the output gate, o_proj and the TP all-reduce to a [tokens, Nh*Dh] output."""
         # <-- MODEL-SPECIFIC: Output gate
         if self.has_output_gate:
-            gate = torch.matmul(hidden_states, self.gate_proj_weight)
-            gate = torch.sigmoid(gate)
+            gate = torch.sigmoid(self._project_gate(gate_input))
             attn_output = attn_output * gate
 
         # Output projection
-        attn_output = torch.matmul(attn_output, self.o_proj_weight)
+        attn_output = self._project_output(attn_output, False)
 
         # >>> PARALLELISM: TP all-reduce <<<
         if self.world_size > 1:
             self.tp_group.all_reduce(attn_output)
 
         return attn_output
+
+    def _write_kv(self, k, v, slots, block_size):
+        k = k.reshape(-1, self.head_dim)
+        v = v.reshape(-1, self.head_dim)
+        if self.k_cache.dtype == torch.float8_e4m3fn:
+            k = self._kv_for_cache(k)
+            v = self._kv_for_cache(v)
+            if self.k_scale is not None:
+                k = k * self.k_scale
+            if self.v_scale is not None:
+                v = v * self.v_scale
+            k = k.clamp(-240.0, 240.0).to(self.k_cache.dtype)
+            v = v.clamp(-240.0, 240.0).to(self.v_cache.dtype)
+        else:
+            k = self._kv_for_cache(k.to(self.k_cache.dtype))
+            v = self._kv_for_cache(v.to(self.v_cache.dtype))
+
+        if self.speculative_kv:
+            # A corrected slot in an unallocated block is -1. Discard its
+            # write in the reserved null block, including padded draft rows.
+            slots = slots.clamp_min(0)
+        heads = self.num_key_value_heads_per_rank
+        block = (slots // block_size).repeat(heads)
+        pos = (slots % block_size).repeat(heads)
+        head = torch.arange(heads, device=slots.device).repeat_interleave(
+            slots.shape[0]
+        )
+        if self.k_cache.ndim == 5:
+            for lane in (0, 1):
+                index = (torch.where(pos % 2 == lane, block, 0), head, pos // 2)
+                stored = self.k_cache[index]
+                new = torch.where(index[0].unsqueeze(-1) != 0, k, stored[..., lane])
+                pair = (new, stored[..., 1]) if lane == 0 else (stored[..., 0], new)
+                self.k_cache.index_put_(index, torch.stack(pair, dim=-1))
+        else:
+            self.k_cache.index_put_((block, head, pos), k)
+        self.v_cache.index_put_((block, head, pos), v)
+        return k, v
 
     def _kv_for_cache(self, x: torch.Tensor) -> torch.Tensor:
         """Return the keys or values to write to the cache.
@@ -996,6 +1064,17 @@ class Qwen3_5DeltaNet(nn.Module):
                 f"VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE={self._dn_conv_write!r} "
                 f"is not valid. Set it to one of {_DELTANET_CONV_STATE_WRITES}."
             )
+        self._dn_conv_decode_inplace = (
+            os.environ.get("VLLM_NEURON_BACKEND_DELTANET_CONV_DECODE_INPLACE", "0")
+            == "1"
+        )
+        self._dn_fused_conv_decode = (
+            os.environ.get("VLLM_NEURON_BACKEND_DELTANET_FUSED_CONV_DECODE", "0")
+            == "1"
+        )
+        self._dn_decode_fast_bf16 = (
+            os.environ.get("VLLM_NEURON_BACKEND_DELTANET_FAST_BF16", "0") == "1"
+        )
 
         # Log the kernel toggles once, here: forward() is traced, and a log call
         # there is a Dynamo graph break. forward() re-reads the first three from
@@ -1112,9 +1191,24 @@ class Qwen3_5DeltaNet(nn.Module):
         max_batch_size = state_pool_rows(
             config.neuron_config.num_seqs_buckets if config.neuron_config else None
         )
+        self.num_speculative_tokens = getattr(
+            config.neuron_config, "num_speculative_tokens", 0
+        )
+        if self.num_speculative_tokens:
+            from vllm_neuron.vllm.worker.deltanet_state_slots import (
+                speculative_padding_rows,
+            )
+
+            max_batch_size += speculative_padding_rows(
+                config.neuron_config.num_seqs_buckets
+            )
+        columns = (
+            (self.num_speculative_tokens + 1,) if self.num_speculative_tokens else ()
+        )
         self.recurrent_state = nn.Parameter(
             torch.zeros(
                 max_batch_size,
+                *columns,
                 self.num_value_heads_per_rank,
                 self.key_dim,
                 self.value_dim,
@@ -1152,7 +1246,7 @@ class Qwen3_5DeltaNet(nn.Module):
             torch.zeros(
                 max_batch_size,
                 qkv_size_per_rank,
-                self.conv_kernel - 1,
+                self.conv_kernel - 1 + self.num_speculative_tokens,
                 dtype=self.dtype,
             ),
             requires_grad=False,
@@ -1356,6 +1450,7 @@ class Qwen3_5DeltaNet(nn.Module):
         slot_idx: torch.Tensor,
         new_conv_state: torch.Tensor,
         deltanet_snapshot_rows: torch.Tensor | None,
+        snap_conv_state: torch.Tensor | None = None,
     ) -> None:
         """Write the conv window of the prefill request to its state row and snapshot row.
 
@@ -1375,6 +1470,8 @@ class Qwen3_5DeltaNet(nn.Module):
         earlier compiler (vLLM 0.27.1 image) did so at 256 too, and the bucket took
         83 ms. Both writes give the buffers the same values.
         """
+        if snap_conv_state is None:
+            snap_conv_state = new_conv_state
         if getattr(self, "_dn_conv_write", "select") == "scatter":
             self.conv_state.index_put_(
                 (slot_idx,), new_conv_state.to(self.conv_state.dtype)
@@ -1382,19 +1479,23 @@ class Qwen3_5DeltaNet(nn.Module):
             if deltanet_snapshot_rows is not None:
                 self.conv_snapshot.index_put_(
                     (deltanet_snapshot_rows[1:2],),
-                    new_conv_state.to(self.conv_snapshot.dtype),
+                    snap_conv_state.to(self.conv_snapshot.dtype),
                 )
             return
 
-        def _select_write(buf: torch.Tensor, row: torch.Tensor) -> None:
+        def _select_write(
+            buf: torch.Tensor, row: torch.Tensor, state: torch.Tensor
+        ) -> None:
             rows = buf.shape[0]
             row_ids = torch.arange(rows, device=row.device).reshape(rows, 1, 1)
             hit = row[:1].long().reshape(1, 1, 1) == row_ids
-            buf.copy_(torch.where(hit, new_conv_state.to(buf.dtype), buf))
+            buf.copy_(torch.where(hit, state.to(buf.dtype), buf))
 
-        _select_write(self.conv_state, slot_idx)
+        _select_write(self.conv_state, slot_idx, new_conv_state)
         if deltanet_snapshot_rows is not None:
-            _select_write(self.conv_snapshot, deltanet_snapshot_rows[1:2])
+            _select_write(
+                self.conv_snapshot, deltanet_snapshot_rows[1:2], snap_conv_state
+            )
 
     def _recurrent_step(
         self,
@@ -1544,6 +1645,53 @@ class Qwen3_5DeltaNet(nn.Module):
                 return grid
         return 0
 
+    def _conv_decode_inplace_grid(self, qkv: torch.Tensor) -> int:
+        """Return the grid for B-sharded in-place NKI conv1d decode, or 0 if ineligible."""
+        if not getattr(self, "_dn_conv_decode_inplace", False):
+            return 0
+        if not can_run_kernel(qkv):
+            return 0
+        batch, channels = qkv.shape
+        if channels % 128 != 0 or channels // 128 > 128:
+            return 0
+        for grid in _decode_kernel_grids():
+            if batch % grid == 0:
+                return grid
+        return 0
+
+    def _fused_conv_decode_grid(
+        self, hidden_states: torch.Tensor, batch_size: int, spec_decode: bool = False
+    ) -> int:
+        """Return the grid for fused in-place conv+recurrent DeltaNet decode, or 0."""
+        if not getattr(self, "_dn_fused_conv_decode", False):
+            return 0
+        if not can_run_kernel(hidden_states):
+            return 0
+        if self.key_dim != 128 or self.value_dim != 128:
+            return 0
+        if self.recurrent_state.dtype != torch.bfloat16:
+            return 0
+        hk = self.num_key_heads_per_rank
+        hv = self.num_value_heads_per_rank
+        if hk <= 0 or hv <= 0 or hv % hk != 0 or (2 * hk + hv) > _BATCHED_DECODE_MAX_ROWS:
+            return 0
+        row_bytes = hv * self.value_dim * self.recurrent_state.element_size()
+        for grid in _decode_kernel_grids():
+            if (
+                batch_size % grid == 0
+                and batch_size // grid * row_bytes <= _INPLACE_DECODE_MAX_STATE_BYTES
+            ):
+                return grid
+            if (
+                spec_decode
+                and batch_size == 1
+                and hk % grid == 0
+                and hv % grid == 0
+                and (row_bytes // grid) <= _INPLACE_DECODE_MAX_STATE_BYTES
+            ):
+                return grid
+        return 0
+
     def _inplace_decode_grid(self, query: torch.Tensor) -> int:
         """Return the grid of the in-place decode kernel for query (B, ...), or 0 if it cannot run."""
         if not can_run_kernel(query):
@@ -1619,6 +1767,7 @@ class Qwen3_5DeltaNet(nn.Module):
             slot_idx.to(torch.int32).reshape(B, 1),
             torch.eye(128, dtype=torch.float32, device=query.device),
             norm_eps=float(self.group_norm.variance_epsilon),
+            fast_bf16=getattr(self, "_dn_decode_fast_bf16", False),
         )
         if envs.VLLM_NEURON_CPU_MODE:
             # The NKI simulator returns a copy of the buffer. On the device the
@@ -1767,7 +1916,8 @@ class Qwen3_5DeltaNet(nn.Module):
         g: torch.Tensor,
         beta: torch.Tensor,
         initial_state: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        snap_len: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         """Sequential DeltaNet forward for prefill (pure PyTorch, no NKI)."""
         B, H, S, k_dim = query.shape
         v_dim = value.shape[-1]
@@ -1784,6 +1934,7 @@ class Qwen3_5DeltaNet(nn.Module):
         else:
             state = initial_state.float()
 
+        snap_state = state
         outputs = []
         for t in range(S):
             q_t = query[:, :, t]  # [B, H, k_dim]
@@ -1796,10 +1947,14 @@ class Qwen3_5DeltaNet(nn.Module):
             kv_mem = (state * k_t.unsqueeze(-1)).sum(dim=-2)  # [B, H, v_dim]
             delta = (v_t - kv_mem) * beta_t
             state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+            if snap_len is not None and (t + 1) % 128 == 0:
+                snap_state = torch.where(snap_len == t + 1, state, snap_state)
             output_t = (state * q_t.unsqueeze(-1)).sum(dim=-2)  # [B, H, v_dim]
             outputs.append(output_t)
 
         output = torch.stack(outputs, dim=2)  # [B, H, S, v_dim]
+        if snap_len is not None:
+            return output, state, snap_state
         return output, state
 
     def _nki_chunked_forward(
@@ -1891,7 +2046,8 @@ class Qwen3_5DeltaNet(nn.Module):
         g: torch.Tensor,
         beta: torch.Tensor,
         initial_state: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        snap_len: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         """Fused chunked DeltaNet prefill via the v2 NKI kernel.
 
         query and key are [B, S, Hk, dk] without the GQA repeat, and value is
@@ -1903,7 +2059,10 @@ class Qwen3_5DeltaNet(nn.Module):
         Returns the output [B, Hv, S, dv] and the final state [B, Hv, dk, dv],
         both float32, like `_nki_chunked_forward`.
         """
-        from vllm_neuron.nki.deltanet.fused_v2 import deltanet_prefill_v2
+        from vllm_neuron.nki.deltanet.fused_v2 import (
+            deltanet_prefill_v2,
+            deltanet_prefill_v2_with_snap,
+        )
 
         q = _swap_adjacent_dims(query)
         k = _swap_adjacent_dims(key)
@@ -1941,42 +2100,69 @@ class Qwen3_5DeltaNet(nn.Module):
         lower_mask, identity_mat, upper_diag_mask, level_masks = (
             _deltanet_v2_masks_device(query.device)
         )
-        wrapped_kernel = wrap_nki(deltanet_prefill_v2)
+        wrapped_kernel = wrap_nki(
+            deltanet_prefill_v2 if snap_len is None else deltanet_prefill_v2_with_snap
+        )
         options = dict(
             formulation=getattr(self, "_dn_formulation", "fused"),
             gemm_dtype=getattr(self, "_dn_gemm_dtype", "fp32"),
             inverse_dtype=getattr(self, "_dn_inverse_dtype", "fp32"),
             lookahead=getattr(self, "_dn_lookahead", 0),
-            revision=1,
+            revision=1 if snap_len is None else 2,
         )
 
+        snapshot_args = ()
+        if snap_len is not None:
+            snap_chunk_idx = (
+                ((snap_len // 128) - 1).clamp(0, S // 128 - 1).reshape(1, 1).int()
+            )
+            snapshot_args = (snap_chunk_idx,)
+        snapshots = []
         outputs = []
         states = []
         for kh_start in range(0, BHk, kh_per_launch):
             kh_end = kh_start + kh_per_launch
             vh_start = kh_start * group
             vh_end = kh_end * group
-            out_part, state_part = wrapped_kernel[grid](
+            parts = wrapped_kernel[grid](
                 q_flat[kh_start:kh_end],
                 k_flat[kh_start:kh_end],
                 v_flat[vh_start:vh_end],
                 g_flat[vh_start:vh_end],
                 beta_flat[vh_start:vh_end],
                 state_flat[vh_start:vh_end],
+                *snapshot_args,
                 lower_mask,
                 identity_mat,
                 upper_diag_mask,
                 level_masks,
                 **options,
             )
-            outputs.append(out_part)
-            states.append(state_part)
+            outputs.append(parts[0])
+            states.append(parts[1])
+            if snap_len is not None:
+                snapshots.append(parts[2])
 
         output_flat = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
         final_state_flat = states[0] if len(states) == 1 else torch.cat(states, dim=0)
         output = output_flat.reshape(B, Hv, S, v_dim)
         new_state = final_state_flat.reshape(B, Hv, k_dim, v_dim)
+        if snap_len is not None:
+            return output, new_state, torch.cat(snapshots, dim=0).reshape_as(new_state)
         return output, new_state
+
+    def _project_inputs(self, hidden_states):
+        return (
+            torch.matmul(hidden_states, self.qkv_proj_weight),
+            torch.matmul(hidden_states, self.z_proj_weight),
+        )
+
+    def _project_inputs_fused(self, hidden_states):
+        qkv, z = self._project_inputs(hidden_states)
+        return torch.cat([qkv, z], dim=-1)
+
+    def _project_output(self, output):
+        return torch.matmul(output, self.o_proj_weight)
 
     def forward(
         self,
@@ -1986,13 +2172,17 @@ class Qwen3_5DeltaNet(nn.Module):
         batch_slot_indices: torch.Tensor | None = None,
         deltanet_padding_mask: torch.Tensor | None = None,
         deltanet_snapshot_rows: torch.Tensor | None = None,
+        prev_deltanet_col: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """DeltaNet forward: conv1d → projections → delta rule → gate → out_proj.
 
         ``deltanet_snapshot_rows`` is ``[restore_row, save_row]`` of a prefill step
         with prefix caching. A restore row other than 0 gives the initial state.
-        The step writes its final state to the save row (row 0 is a scratch row).
+        An optional third entry selects the local prefix length to save. Otherwise
+        the step saves its final state. Row 0 is a scratch row.
         """
+        snap_len = None
+        has_snapshot_rows = deltanet_snapshot_rows is not None
         if not is_prefill or getattr(self, "num_snapshot_rows", 0) < 2:
             deltanet_snapshot_rows = None
         # >>> PARALLELISM: All-gather for SP during prefill <<<
@@ -2004,6 +2194,9 @@ class Qwen3_5DeltaNet(nn.Module):
         if is_prefill:
             batch_size = 1
             seq_len = tokens
+        elif self.num_speculative_tokens and batch_slot_indices is not None:
+            batch_size = batch_slot_indices.shape[0]
+            seq_len = tokens // batch_size
         else:
             batch_size = tokens
             seq_len = 1
@@ -2029,11 +2222,87 @@ class Qwen3_5DeltaNet(nn.Module):
         else:
             slot_idx = batch_slot_indices
 
+        # ── Fast fused in-place decode path (conv1d + SiLU + GQA + recurrence + gated norm) ──
+        spec_decode = self.num_speculative_tokens > 0 and not is_prefill
+        if spec_decode and prev_deltanet_col is None:
+            prev_deltanet_col = torch.zeros_like(slot_idx)
+        _use_fused_decode = (
+            (
+                not spec_decode
+                or (
+                    seq_len == self.num_speculative_tokens + 1
+                    and not has_snapshot_rows
+                    and self.conv_kernel == 4
+                )
+            )
+            and not is_prefill
+            and deltanet_snapshot_rows is None
+            and getattr(self, "_dn_decode_kernel", "v1") == "inplace"
+            and os.environ.get("VLLM_NEURON_DISABLE_NKI_DELTANET", "") != "1"
+            and os.environ.get("VLLM_NEURON_NKI_DECODE", "1") == "1"
+        )
+        _fused_grid = (
+            self._fused_conv_decode_grid(
+                hidden_states, batch_size, spec_decode=spec_decode
+            )
+            if _use_fused_decode
+            else 0
+        )
+        if _fused_grid:
+            qkvz = self._project_inputs_fused(hidden_states)
+            a = torch.matmul(hidden_states, self.a_proj_weight)
+            b = torch.matmul(hidden_states, self.b_proj_weight)
+            if spec_decode:
+                from vllm_neuron.nki.deltanet.decode_spec_verify_inplace import (
+                    deltanet_spec_verify_inplace as kernel,
+                )
+
+                qkvz = qkvz.reshape(batch_size, seq_len, -1)
+                a = a.reshape(batch_size, seq_len, -1)
+                b = b.reshape(batch_size, seq_len, -1)
+                columns = (
+                    prev_deltanet_col.to(torch.int32)
+                    .reshape(batch_size, 1)
+                    .contiguous(),
+                )
+            else:
+                from vllm_neuron.nki.deltanet.decode_conv_and_recurrent_inplace import (
+                    deltanet_conv_and_decode_inplace as kernel,
+                )
+
+                columns = ()
+            output, new_conv_state, new_rec_state = wrap_nki(kernel)[_fused_grid](
+                qkvz.contiguous(),
+                a.contiguous(),
+                b.contiguous(),
+                self.conv_weight.squeeze(1).contiguous(),
+                self.conv_state,
+                self.a_log.float()
+                .reshape(self.num_value_heads_per_rank, 1)
+                .contiguous(),
+                self.dt_bias.float()
+                .reshape(self.num_value_heads_per_rank, 1)
+                .contiguous(),
+                self.group_norm.weight.float().reshape(1, self.value_dim).contiguous(),
+                self.recurrent_state,
+                slot_idx.to(torch.int32).reshape(batch_size, 1).contiguous(),
+                *columns,
+                torch.eye(128, dtype=torch.float32, device=hidden_states.device),
+                Hk=self.num_key_heads_per_rank,
+                norm_eps=float(self.group_norm.variance_epsilon),
+                fast_bf16=getattr(self, "_dn_decode_fast_bf16", False),
+            )
+            if envs.VLLM_NEURON_CPU_MODE:
+                with torch.no_grad():
+                    self.conv_state.copy_(new_conv_state)
+                    self.recurrent_state.copy_(new_rec_state)
+            output = self._project_output(output.to(self.dtype).reshape(tokens, -1))
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+            return output
+
         # ── Projections ──
-        # QKV: [tokens, hidden] @ [hidden, qkv_per_rank] → [tokens, qkv_per_rank]
-        qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
-        # Z (output gate): [tokens, hidden] @ [hidden, z_per_rank] → [tokens, z_per_rank]
-        z = torch.matmul(hidden_states, self.z_proj_weight)
+        qkv, z = self._project_inputs(hidden_states)
         # A, B (decay/beta projections): [tokens, hidden] @ [hidden, num_v_heads_per_rank]
         a = torch.matmul(hidden_states, self.a_proj_weight)
         b = torch.matmul(hidden_states, self.b_proj_weight)
@@ -2054,6 +2323,8 @@ class Qwen3_5DeltaNet(nn.Module):
             # size 1, and it does not mix a prefill with a decode. `batch_size`
             # above is 1 for this reason.
             prev_ctx = self.conv_state[slot_idx].to(qkv.dtype)
+            if self.num_speculative_tokens:
+                prev_ctx = prev_ctx[..., :k_minus_1]
             if deltanet_snapshot_rows is not None:
                 # A prefix cache hit starts from the saved conv window of its prefix.
                 snap_src = deltanet_snapshot_rows[:1]
@@ -2110,45 +2381,96 @@ class Qwen3_5DeltaNet(nn.Module):
             # last K-1 real positions are conv_in[real_len : real_len + K-1], which
             # is always in range and spans the chunk boundary when real_len < K-1.
             real_len = deltanet_padding_mask.float().sum().to(torch.int32)
-            conv_idx = real_len + torch.arange(
-                k_minus_1, device=qkv.device, dtype=torch.int32
-            )
-            if token_major:
-                # [K-1, qkv_per_rank] -> the state layout [1, qkv_per_rank, K-1]
-                new_conv_state = (
-                    conv_in.index_select(0, conv_idx.long())
-                    .transpose(0, 1)
-                    .unsqueeze(0)
-                    .contiguous()
-                )
+            offsets = torch.arange(k_minus_1, device=qkv.device, dtype=torch.int32)
+
+            def conv_window(length):
+                idx = (length + offsets).long()
+                if token_major:
+                    return (
+                        conv_in.index_select(0, idx)
+                        .transpose(0, 1)
+                        .unsqueeze(0)
+                        .contiguous()
+                    )
+                return conv_in.index_select(-1, idx).contiguous()
+
+            new_conv_state = conv_window(real_len)
+            snap_conv_state = new_conv_state
+            if (
+                deltanet_snapshot_rows is not None
+                and deltanet_snapshot_rows.shape[0] == 3
+            ):
+                snap_len = deltanet_snapshot_rows[2].int().clamp(0, seq_len)
+                snap_conv_state = conv_window(snap_len)
+            if self.num_speculative_tokens:
+                self.conv_state[slot_idx, :, :k_minus_1] = new_conv_state
+                if deltanet_snapshot_rows is not None:
+                    self.conv_snapshot[deltanet_snapshot_rows[1:2]] = snap_conv_state
             else:
-                new_conv_state = conv_in.index_select(-1, conv_idx.long()).contiguous()
-            self._write_prefill_conv_state(
-                slot_idx, new_conv_state, deltanet_snapshot_rows
-            )
+                self._write_prefill_conv_state(
+                    slot_idx, new_conv_state, deltanet_snapshot_rows, snap_conv_state
+                )
             qkv_post_conv = F.silu(conv_out)
             if not token_major:
                 # [1, qkv_per_rank, tokens] -> [tokens, qkv_per_rank]
                 qkv_post_conv = qkv_post_conv.squeeze(0).transpose(0, 1)
+        elif spec_decode:
+            history = self.conv_state[slot_idx]
+            width = self.conv_kernel - 1
+            cols = prev_deltanet_col[:, None, None] + torch.arange(
+                width, device=qkv.device
+            )
+            window = history.gather(-1, cols.long().expand(-1, history.shape[1], -1))
+            inputs = torch.cat(
+                (window, qkv.reshape(batch_size, seq_len, -1).transpose(1, 2)), -1
+            )
+            steps = [
+                (
+                    inputs[..., i : i + self.conv_kernel] * self.conv_weight.squeeze(1)
+                ).sum(-1)
+                for i in range(seq_len)
+            ]
+            qkv_post_conv = F.silu(torch.stack(steps, dim=1)).reshape(tokens, -1)
+            self.conv_state[slot_idx, :, : width + seq_len - 1] = inputs[..., 1:]
         else:
-            # Decode: [B, qkv_per_rank, 1] — each request has 1 new token
-            qkv_3d = qkv.unsqueeze(-1)  # [B, qkv_per_rank, 1]
-            conv_state = self.conv_state[slot_idx]  # [B, qkv_per_rank, kernel-1]
-            conv_input = torch.cat(
-                [conv_state, qkv_3d], dim=-1
-            )  # [B, qkv_per_rank, kernel]
+            conv_grid = self._conv_decode_inplace_grid(qkv)
+            if conv_grid:
+                from vllm_neuron.nki.deltanet.decode_conv_inplace import (
+                    deltanet_conv_decode_inplace,
+                )
 
-            # Manual depthwise conv: sum over kernel_size dimension
-            w = self.conv_weight.squeeze(1)  # [qkv_per_rank, kernel_size]
-            conv_out = (conv_input * w.unsqueeze(0)).sum(
-                dim=-1, keepdim=True
-            )  # [B, qkv_per_rank, 1]
+                qkv_post_conv, new_conv_state = wrap_nki(
+                    deltanet_conv_decode_inplace
+                )[conv_grid](
+                    qkv.contiguous(),
+                    self.conv_weight.squeeze(1).contiguous(),
+                    self.conv_state,
+                    slot_idx.to(torch.int32).reshape(batch_size, 1).contiguous(),
+                )
+                if envs.VLLM_NEURON_CPU_MODE:
+                    with torch.no_grad():
+                        self.conv_state.copy_(new_conv_state)
+            else:
+                # Decode: [B, qkv_per_rank, 1] — each request has 1 new token
+                qkv_3d = qkv.unsqueeze(-1)  # [B, qkv_per_rank, 1]
+                conv_state = self.conv_state[slot_idx]  # [B, qkv_per_rank, kernel-1]
+                conv_input = torch.cat(
+                    [conv_state, qkv_3d], dim=-1
+                )  # [B, qkv_per_rank, kernel]
 
-            # Update conv state: shift in new token
-            new_conv_state = conv_input[:, :, -(self.conv_kernel - 1) :].contiguous()
-            self._write_decode_conv_state(slot_idx, new_conv_state)
-            # [B, qkv_per_rank, 1] → squeeze → [B, qkv_per_rank] = [tokens, qkv_per_rank]
-            qkv_post_conv = F.silu(conv_out.squeeze(-1))  # [B, qkv_per_rank]
+                # Manual depthwise conv: sum over kernel_size dimension
+                w = self.conv_weight.squeeze(1)  # [qkv_per_rank, kernel_size]
+                conv_out = (conv_input * w.unsqueeze(0)).sum(
+                    dim=-1, keepdim=True
+                )  # [B, qkv_per_rank, 1]
+
+                # Update conv state: shift in new token
+                new_conv_state = conv_input[
+                    :, :, -(self.conv_kernel - 1) :
+                ].contiguous()
+                self._write_decode_conv_state(slot_idx, new_conv_state)
+                # [B, qkv_per_rank, 1] → squeeze → [B, qkv_per_rank] = [tokens, qkv_per_rank]
+                qkv_post_conv = F.silu(conv_out.squeeze(-1))  # [B, qkv_per_rank]
 
         # ── Split Q, K, V from post-conv output ──
         q_size = self.num_key_heads_per_rank * self.key_dim
@@ -2170,64 +2492,6 @@ class Qwen3_5DeltaNet(nn.Module):
             batch_size, seq_len, self.num_value_heads_per_rank, self.value_dim
         )
 
-        # ── Gating: beta and g ──
-        beta = b.reshape(batch_size, seq_len, self.num_value_heads_per_rank).sigmoid()
-        g = -self.a_log.float().exp() * F.softplus(
-            a.reshape(batch_size, seq_len, self.num_value_heads_per_rank).float()
-            + self.dt_bias.float()
-        )
-
-        # ── Neutralize padding positions (prevents recurrent state corruption) ──
-        # deltanet_padding_mask: [T] bf16 tensor, 1.0 for real tokens, 0.0 for padding.
-        # Passed as a direct argument (not self.) so Dynamo traces it as a graph input.
-        #
-        # torch.where, not `x * mask`. A padded row carries whatever the attention
-        # layers computed from unwritten cache slots, and that can overflow bf16 to
-        # Inf. Then g = -Inf, and -Inf * 0 is NaN, exp(NaN) is NaN, and the state
-        # is lost for every real token that follows. Zeroing q, k and v as well
-        # keeps the update k @ ((v - kv_mem) * beta) at 0 * 0 instead of 0 * Inf.
-        if is_prefill:
-            is_real = deltanet_padding_mask.reshape(batch_size, seq_len, 1) != 0
-            g = torch.where(is_real, g, torch.zeros_like(g))
-            beta = torch.where(is_real, beta, torch.zeros_like(beta))
-            is_real_h = is_real.unsqueeze(-1)
-            query = torch.where(is_real_h, query, torch.zeros_like(query))
-            key = torch.where(is_real_h, key, torch.zeros_like(key))
-            value = torch.where(is_real_h, value, torch.zeros_like(value))
-
-        # The v2 prefill kernel reads q and k for each k-head and v in the model
-        # dtype, so keep them before the GQA repeat and the float32 cast.
-        query_kh, key_kh, value_md = query, key, value
-
-        # ── Expand K heads to match V heads (factor = num_v_heads / num_k_heads) ──
-        head_repeat = self.num_value_heads_per_rank // self.num_key_heads_per_rank
-        if head_repeat > 1:
-            query = (
-                query.unsqueeze(3)
-                .expand(-1, -1, -1, head_repeat, -1)
-                .reshape(
-                    batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
-                )
-            )
-            key = (
-                key.unsqueeze(3)
-                .expand(-1, -1, -1, head_repeat, -1)
-                .reshape(
-                    batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
-                )
-            )
-
-        # Convert to (B, H, S, dim) and convert to float32 for recurrence.
-        # A decode step takes the reshape path. See _swap_adjacent_dims.
-        query = _swap_adjacent_dims(query).float()
-        key = _swap_adjacent_dims(key).float()
-        value = _swap_adjacent_dims(value).float()
-        g = _swap_adjacent_dims(g).float()
-        beta = _swap_adjacent_dims(beta).float()
-
-        # ── Delta Rule Recurrence ──
-        recurrent_state = self.recurrent_state[slot_idx]
-
         _use_nki_deltanet = (
             can_run_kernel(query)
             and not os.environ.get("VLLM_NEURON_DISABLE_NKI_DELTANET", "") == "1"
@@ -2239,126 +2503,226 @@ class Qwen3_5DeltaNet(nn.Module):
             _use_nki_deltanet and os.environ.get("VLLM_NEURON_NKI_DECODE", "1") == "1"
         )
 
-        # Do not log the resolved path here. This function is traced by Dynamo, and a
-        # Python side effect (even adding to a set to log only once) is a graph break
-        # that fails compilation. __init__ logs the toggles instead.
-        # True when the decode kernel also applies the gated norm (gdn_tkg).
-        gated_output = False
-        if is_prefill:
-            # Zero initial state for fresh sequences (position 0 = new sequence).
-            # Warmup forward passes pollute the buffer; this in-graph reset ensures
-            # the first real prefill starts clean. For chunked prefill continuations
-            # (position > 0) the buffer carries valid state from the prior chunk.
-            #
-            # The reset applies to row `slot_idx` only, which is the row of the
-            # one request of this step. A prefill step carries one request, so
-            # the position of that request decides its own reset. This reset also
-            # cleans the row after a decode warmup, which writes every row.
-            # A decode step needs no reset, because a decode is a continuation.
-            if deltanet_snapshot_rows is not None:
-                # A prefix cache hit starts from the saved state of its prefix. Its
-                # first position is not 0, so the reset below keeps this state.
-                snap_src = deltanet_snapshot_rows[:1]
-                restore = (snap_src != 0).reshape(1, 1, 1, 1)
-                recurrent_state = torch.where(
-                    restore, self.recurrent_snapshot[snap_src], recurrent_state
+        # Fast in-place decode path: skip unused beta/g/GQA/float32 and avoid
+        # emitting an unreferenced XLA gather on self.recurrent_state[slot_idx].
+        _fast_inplace_grid = (
+            self._inplace_decode_grid(query)
+            if (
+                not is_prefill
+                and not spec_decode
+                and _nki_decode
+                and getattr(self, "_dn_decode_kernel", "v1") == "inplace"
+                and deltanet_snapshot_rows is None
+            )
+            else 0
+        )
+        if _fast_inplace_grid:
+            output = self._nki_inplace_decode_step(
+                query, key, value, a, b, z, slot_idx, _fast_inplace_grid
+            )
+            new_recurrent_state = None
+            gated_output = True
+        else:
+            # ── Gating: beta and g ──
+            beta = b.reshape(
+                batch_size, seq_len, self.num_value_heads_per_rank
+            ).sigmoid()
+            g = -self.a_log.float().exp() * F.softplus(
+                a.reshape(batch_size, seq_len, self.num_value_heads_per_rank).float()
+                + self.dt_bias.float()
+            )
+
+            # ── Neutralize padding positions (prevents recurrent state corruption) ──
+            if is_prefill:
+                is_real = deltanet_padding_mask.reshape(batch_size, seq_len, 1) != 0
+                g = torch.where(is_real, g, torch.zeros_like(g))
+                beta = torch.where(is_real, beta, torch.zeros_like(beta))
+                is_real_h = is_real.unsqueeze(-1)
+                query = torch.where(is_real_h, query, torch.zeros_like(query))
+                key = torch.where(is_real_h, key, torch.zeros_like(key))
+                value = torch.where(is_real_h, value, torch.zeros_like(value))
+
+            # The v2 prefill kernel reads q and k for each k-head and v in the model
+            # dtype, so keep them before the GQA repeat and the float32 cast.
+            query_kh, key_kh, value_md = query, key, value
+
+            # ── Expand K heads to match V heads (factor = num_v_heads / num_k_heads) ──
+            head_repeat = self.num_value_heads_per_rank // self.num_key_heads_per_rank
+            if head_repeat > 1:
+                query = (
+                    query.unsqueeze(3)
+                    .expand(-1, -1, -1, head_repeat, -1)
+                    .reshape(
+                        batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
+                    )
                 )
-            if positions is not None:
-                reset_mask = (positions[:1].long() == 0).reshape(1, 1, 1, 1)
-                # torch.where, not `state * (1 - mask)`: a warmup pass can leave
-                # NaN or Inf in the buffer and NaN * 0 is still NaN, which then
-                # poisons every real request that follows.
-                recurrent_state = torch.where(
-                    reset_mask, torch.zeros_like(recurrent_state), recurrent_state
+                key = (
+                    key.unsqueeze(3)
+                    .expand(-1, -1, -1, head_repeat, -1)
+                    .reshape(
+                        batch_size, seq_len, self.num_value_heads_per_rank, self.key_dim
+                    )
                 )
 
-            if _nki_prefill and getattr(self, "_dn_prefill_kernel", "v1") == "v2":
-                output, new_recurrent_state = self._nki_chunked_forward_v2(
-                    query_kh, key_kh, value_md, g, beta, initial_state=recurrent_state
-                )
-            elif _nki_prefill:
-                output, new_recurrent_state = self._nki_chunked_forward(
-                    query, key, value, g, beta, initial_state=recurrent_state
-                )
+            # Convert to (B, H, S, dim) and convert to float32 for recurrence.
+            # A decode step takes the reshape path. See _swap_adjacent_dims.
+            query = _swap_adjacent_dims(query).float()
+            key = _swap_adjacent_dims(key).float()
+            value = _swap_adjacent_dims(value).float()
+            g = _swap_adjacent_dims(g).float()
+            beta = _swap_adjacent_dims(beta).float()
+
+            # ── Delta Rule Recurrence ──
+            if self.num_speculative_tokens:
+                recurrent_state = self.recurrent_state[
+                    slot_idx, 0 if is_prefill else prev_deltanet_col
+                ]
             else:
-                output, new_recurrent_state = self._chunked_forward(
-                    query, key, value, g, beta, initial_state=recurrent_state
+                recurrent_state = self.recurrent_state[slot_idx]
+
+            # Do not log the resolved path here. This function is traced by Dynamo, and a
+            # Python side effect (even adding to a set to log only once) is a graph break
+            # that fails compilation. __init__ logs the toggles instead.
+            # True when the decode kernel also applies the gated norm (gdn_tkg).
+            gated_output = False
+            if is_prefill:
+                if deltanet_snapshot_rows is not None:
+                    snap_src = deltanet_snapshot_rows[:1]
+                    restore = (snap_src != 0).reshape(1, 1, 1, 1)
+                    recurrent_state = torch.where(
+                        restore, self.recurrent_snapshot[snap_src], recurrent_state
+                    )
+                if positions is not None:
+                    reset_mask = (positions[:1].long() == 0).reshape(1, 1, 1, 1)
+                    recurrent_state = torch.where(
+                        reset_mask, torch.zeros_like(recurrent_state), recurrent_state
+                    )
+
+                if _nki_prefill and (
+                    snap_len is not None
+                    or getattr(self, "_dn_prefill_kernel", "v1") == "v2"
+                ):
+                    states = self._nki_chunked_forward_v2(
+                        query_kh,
+                        key_kh,
+                        value_md,
+                        g,
+                        beta,
+                        initial_state=recurrent_state,
+                        snap_len=snap_len,
+                    )
+                elif _nki_prefill:
+                    states = self._nki_chunked_forward(
+                        query, key, value, g, beta, initial_state=recurrent_state
+                    )
+                else:
+                    states = self._chunked_forward(
+                        query,
+                        key,
+                        value,
+                        g,
+                        beta,
+                        initial_state=recurrent_state,
+                        snap_len=snap_len,
+                    )
+                output, new_recurrent_state = states[:2]
+                snap_recurrent_state = (
+                    states[2] if snap_len is not None else new_recurrent_state
                 )
-        else:
-            decode_kernel = getattr(self, "_dn_decode_kernel", "v1")
-            # "inplace" uses the "batched" path for a batch that it cannot take.
-            batched_grid, batched_sizes = (
-                self._batched_decode_groups(query_kh)
-                if decode_kernel in ("batched", "inplace")
-                else (0, ())
-            )
-            if len(batched_sizes) > 1 and deltanet_snapshot_rows is not None:
-                # The grouped calls write the state rows in place, so they do
-                # not give the new state of the full batch for a snapshot.
-                batched_grid = 0
-            inplace_grid = (
-                self._inplace_decode_grid(query_kh)
-                if decode_kernel == "inplace" and deltanet_snapshot_rows is None
-                else 0
-            )
-            if _nki_decode and inplace_grid:
-                # The kernel writes the new state rows in place, so the write
-                # below does not occur.
-                output = self._nki_inplace_decode_step(
-                    query_kh, key_kh, value_md, a, b, z, slot_idx, inplace_grid
-                )
+            elif spec_decode:
+                steps = []
+                for i in range(seq_len):
+                    t = slice(i, i + 1)
+                    step, state = self._recurrent_step(
+                        query[:, :, t],
+                        key[:, :, t],
+                        value[:, :, t],
+                        g[:, :, t],
+                        beta[:, :, t],
+                        recurrent_state.float(),
+                    )
+                    recurrent_state = state.to(self.recurrent_state.dtype)
+                    self.recurrent_state[slot_idx, i] = recurrent_state
+                    steps.append(step)
+                output = torch.cat(steps, dim=2)
+                gated_output = False
                 new_recurrent_state = None
-                gated_output = True
-            elif _nki_decode and decode_kernel == "tkg":
-                output, new_recurrent_state = self._nki_tkg_decode_step(
-                    query_kh, key_kh, value_md, a, b, z, recurrent_state
-                )
-                gated_output = True
-            elif _nki_decode and batched_grid and len(batched_sizes) == 1:
-                # The model writes the new state back with an in-place index_put_
-                # (below). Keep that write. A functional index_put whose result
-                # leaves the graph gave a wrong state at batch 1 in a device test.
-                output, new_recurrent_state = self._nki_batched_decode_step(
-                    query_kh, key_kh, value_md, a, b, z, recurrent_state, batched_grid
-                )
-                gated_output = True
-            elif _nki_decode and batched_grid:
-                # The batch is too large for one call. Each call writes its state
-                # rows in place, so the write below does not occur.
-                output = self._nki_batched_decode_groups(
-                    query_kh,
-                    key_kh,
-                    value_md,
-                    a,
-                    b,
-                    z,
-                    slot_idx,
-                    batched_grid,
-                    batched_sizes,
-                )
-                new_recurrent_state = None
-                gated_output = True
-            elif _nki_decode:
-                output, new_recurrent_state = self._nki_recurrent_step(
-                    query, key, value, g, beta, recurrent_state.float()
-                )
             else:
-                output, new_recurrent_state = self._recurrent_step(
-                    query, key, value, g, beta, recurrent_state.float()
+                decode_kernel = getattr(self, "_dn_decode_kernel", "v1")
+                batched_grid, batched_sizes = (
+                    self._batched_decode_groups(query_kh)
+                    if decode_kernel in ("batched", "inplace")
+                    else (0, ())
                 )
+                if len(batched_sizes) > 1 and deltanet_snapshot_rows is not None:
+                    batched_grid = 0
+                inplace_grid = (
+                    self._inplace_decode_grid(query_kh)
+                    if decode_kernel == "inplace" and deltanet_snapshot_rows is None
+                    else 0
+                )
+                if _nki_decode and inplace_grid:
+                    output = self._nki_inplace_decode_step(
+                        query_kh, key_kh, value_md, a, b, z, slot_idx, inplace_grid
+                    )
+                    new_recurrent_state = None
+                    gated_output = True
+                elif _nki_decode and decode_kernel == "tkg":
+                    output, new_recurrent_state = self._nki_tkg_decode_step(
+                        query_kh, key_kh, value_md, a, b, z, recurrent_state
+                    )
+                    gated_output = True
+                elif _nki_decode and batched_grid and len(batched_sizes) == 1:
+                    output, new_recurrent_state = self._nki_batched_decode_step(
+                        query_kh,
+                        key_kh,
+                        value_md,
+                        a,
+                        b,
+                        z,
+                        recurrent_state,
+                        batched_grid,
+                    )
+                    gated_output = True
+                elif _nki_decode and batched_grid:
+                    output = self._nki_batched_decode_groups(
+                        query_kh,
+                        key_kh,
+                        value_md,
+                        a,
+                        b,
+                        z,
+                        slot_idx,
+                        batched_grid,
+                        batched_sizes,
+                    )
+                    new_recurrent_state = None
+                    gated_output = True
+                elif _nki_decode:
+                    output, new_recurrent_state = self._nki_recurrent_step(
+                        query, key, value, g, beta, recurrent_state.float()
+                    )
+                else:
+                    output, new_recurrent_state = self._recurrent_step(
+                        query, key, value, g, beta, recurrent_state.float()
+                    )
 
         if new_recurrent_state is not None:
             # Write back updated state via index_put_ so the aliasing pass
             # can trace the mutation back to the parameter buffer
-            self.recurrent_state.index_put_(
-                (slot_idx,), new_recurrent_state.to(self.recurrent_state.dtype)
-            )
+            if self.num_speculative_tokens:
+                self.recurrent_state[slot_idx, 0] = new_recurrent_state.to(
+                    self.recurrent_state.dtype
+                )
+            else:
+                self.recurrent_state.index_put_(
+                    (slot_idx,), new_recurrent_state.to(self.recurrent_state.dtype)
+                )
         if deltanet_snapshot_rows is not None:
-            # Write the same bf16 state that the request row holds. A hit that
-            # restores it then starts from the bits that a miss continues from.
+            # Match the dtype used to resume a request at a step boundary.
             self.recurrent_snapshot.index_put_(
                 (deltanet_snapshot_rows[1:2],),
-                new_recurrent_state.to(self.recurrent_snapshot.dtype),
+                snap_recurrent_state.to(self.recurrent_snapshot.dtype),
             )
 
         # ── Output: norm → gate → project ──
@@ -2386,7 +2750,7 @@ class Qwen3_5DeltaNet(nn.Module):
 
         # Flatten heads and project: [tokens, v_per_rank] @ [v_per_rank, hidden]
         output = output.reshape(tokens, -1)
-        output = torch.matmul(output, self.o_proj_weight)
+        output = self._project_output(output)
 
         # >>> PARALLELISM <<<
         if is_prefill:
@@ -2459,16 +2823,19 @@ class Qwen3_5MLP(nn.Module):
         set_weight_loader(self.up_proj_weight, gate_up_loader)
         set_weight_loader(self.down_proj_weight, down_loader)
 
-    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
-        if is_prefill and self.world_size > 1:
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-
-        output = NF.mlp(
+    def _project(self, hidden_states, is_prefill):
+        return NF.mlp(
             hidden_states,
             self.gate_proj_weight,
             self.up_proj_weight,
             self.down_proj_weight,
         )
+
+    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+        if is_prefill and self.world_size > 1:
+            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+
+        output = self._project(hidden_states, is_prefill)
 
         if self.world_size > 1:
             if is_prefill:
@@ -2488,6 +2855,10 @@ class Qwen3_5MLP(nn.Module):
 class Qwen3_5DecoderLayer(nn.Module):
     """Single decoder layer — dispatches to full attention or DeltaNet."""
 
+    full_attention_cls = Qwen3_5FullAttention
+    delta_net_cls = Qwen3_5DeltaNet
+    mlp_cls = Qwen3_5MLP
+
     def __init__(self, config: Qwen3_5Config, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
@@ -2501,11 +2872,11 @@ class Qwen3_5DecoderLayer(nn.Module):
         )
 
         if self.is_full_attention:
-            self.self_attn = Qwen3_5FullAttention(config, layer_idx=layer_idx)
+            self.self_attn = self.full_attention_cls(config, layer_idx=layer_idx)
         else:
-            self.self_attn = Qwen3_5DeltaNet(config, layer_idx=layer_idx)
+            self.self_attn = self.delta_net_cls(config, layer_idx=layer_idx)
 
-        self.mlp = Qwen3_5MLP(config)
+        self.mlp = self.mlp_cls(config)
 
     def forward(
         self,
@@ -2517,6 +2888,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         batch_slot_indices: torch.Tensor | None = None,
         deltanet_padding_mask: torch.Tensor | None = None,
         deltanet_snapshot_rows: torch.Tensor | None = None,
+        prev_deltanet_col: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Self Attention (or DeltaNet)
         residual = hidden_states
@@ -2536,6 +2908,7 @@ class Qwen3_5DecoderLayer(nn.Module):
                 is_prefill=is_prefill,
                 batch_slot_indices=batch_slot_indices,
                 deltanet_padding_mask=deltanet_padding_mask,
+                prev_deltanet_col=prev_deltanet_col,
                 deltanet_snapshot_rows=deltanet_snapshot_rows,
             )
 
@@ -2558,6 +2931,8 @@ class Qwen3_5DecoderLayer(nn.Module):
 class Qwen3_5Model(nn.Module):
     """Qwen3.5 transformer backbone (hybrid layers)."""
 
+    layer_cls = Qwen3_5DecoderLayer
+
     def __init__(self, config: Qwen3_5Config):
         super().__init__()
         self.config = config
@@ -2575,7 +2950,7 @@ class Qwen3_5Model(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                Qwen3_5DecoderLayer(config, layer_idx)
+                self.layer_cls(config, layer_idx)
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
@@ -2607,6 +2982,7 @@ class Qwen3_5Model(nn.Module):
         batch_slot_indices: torch.Tensor | None = None,
         deltanet_padding_mask: torch.Tensor | None = None,
         deltanet_snapshot_rows: torch.Tensor | None = None,
+        prev_deltanet_col: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Use the first full attention layer's metadata (layer 3 in [DDD,A] pattern)
         first_attn_layer_name = (
@@ -2654,6 +3030,7 @@ class Qwen3_5Model(nn.Module):
                 is_prefill=is_prefill,
                 batch_slot_indices=batch_slot_indices,
                 deltanet_padding_mask=deltanet_padding_mask,
+                prev_deltanet_col=prev_deltanet_col,
                 deltanet_snapshot_rows=deltanet_snapshot_rows,
             )
 
@@ -2670,6 +3047,7 @@ class Qwen3_5Model(nn.Module):
 # =============================================================================
 
 
+@async_speculative_decoding
 class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
     """Qwen3.5 model with LM head."""
 
@@ -2682,10 +3060,53 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
     # (NeuronWorker._get_kv_cap_fraction). 0.30 runs out of device memory at TP=4.
     default_kv_cap_fraction = 0.23
 
+    @torch.no_grad()
+    def save_decode_deltanet_snapshot(self, slot_idx, col_idx, snap_row):
+        """Copy the checkpoint after input column col_idx into one snapshot row."""
+        for layer in self.model.layers:
+            if layer.is_full_attention:
+                continue
+            attn = layer.self_attn
+            state = attn.recurrent_state
+            if state.ndim == 5:
+                rec = state.flatten(0, 1).index_select(
+                    0, slot_idx * state.size(1) + col_idx
+                )
+            else:
+                rec = state.index_select(0, slot_idx)
+            taps = torch.arange(attn.conv_snapshot.size(-1), device=col_idx.device)
+            conv = attn.conv_state.index_select(0, slot_idx).index_select(
+                -1, taps + col_idx
+            )
+            for dest, value in (
+                (attn.recurrent_snapshot, rec),
+                (attn.conv_snapshot, conv),
+            ):
+                dest.index_copy_(0, snap_row, value)
+        # A bounded host read waits for this invocation (including its mutations).
+        return (rec.flatten()[:1],)
+
+    uses_deltanet_rollback = True
+    model_cls = Qwen3_5Model
+
     def __init__(self, config: Qwen3_5Config):
         super().__init__()
         self.config = config
-        self.model = Qwen3_5Model(config)
+        self.num_speculative_tokens = getattr(
+            config.neuron_config, "num_speculative_tokens", 0
+        )
+        self.model = self.model_cls(config)
+        if self.num_speculative_tokens:
+            # Synchronous sampling advances the scheduler by the actual accepted
+            # length. The next position minus this boundary selects the column.
+            state_rows = next(
+                layer.self_attn.recurrent_state.shape[0]
+                for layer in self.model.layers
+                if not layer.is_full_attention
+            )
+            self.register_buffer(
+                "verify_boundary", torch.zeros(state_rows, dtype=torch.int32)
+            )
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -2788,10 +3209,43 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         batch_slot_indices = kwargs.get("batch_slot_indices", None)
         deltanet_padding_mask = kwargs.get("deltanet_padding_mask", None)
         deltanet_snapshot_rows = kwargs.get("deltanet_snapshot_rows", None)
+        prev_col = None
+        if self.num_speculative_tokens:
+            slots = batch_slot_indices
+            if slots is None:
+                slots = torch.zeros(1, dtype=torch.long, device=positions.device)
+            first = positions.reshape(slots.shape[0], -1)[:, 0]
+            if not is_prefill:
+                prev_samples = kwargs.get("prev_sampled_token_ids")
+                if prev_samples is None:
+                    prev_col = first - self.verify_boundary[slots]
+                else:
+                    prev_col = (prev_samples >= 0).sum(dim=-1) - 1
+                    prev_drafts = kwargs.get("prev_num_draft_tokens")
+                    if prev_drafts is not None:
+                        # A request absent from the previous batch has a dummy
+                        # future. Its scheduler position still identifies the
+                        # committed boundary in its own persistent state slot.
+                        prev_col = torch.where(
+                            prev_drafts == 0,
+                            first - self.verify_boundary[slots],
+                            prev_col,
+                        )
+                prev_col = prev_col.clamp(0, self.num_speculative_tokens)
+            # Prefill and single-token buckets only populate column zero.
+            boundary = (
+                first + 1
+                if not is_prefill and input_ids.shape[0] > slots.shape[0]
+                else torch.full_like(first, torch.iinfo(torch.int32).max)
+            )
+            self.verify_boundary.index_put_((slots,), boundary)
         hidden_states = self.model(
             input_ids,
             positions,
-            rotary_position_ids=rotary_position_ids,
+            rotary_position_ids=None
+            if self.num_speculative_tokens and not is_prefill
+            else rotary_position_ids,
+            prev_deltanet_col=prev_col,
             attn_metadata=attn_metadata,
             rank=rank,
             inputs_embeds=inputs_embeds,
@@ -2800,15 +3254,15 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
             deltanet_padding_mask=deltanet_padding_mask,
             deltanet_snapshot_rows=deltanet_snapshot_rows,
         )
-
-        hidden_states_for_logits = torch.index_select(
+        select_rows = _logits_row_selector(is_prefill, spec_decode_metadata, T, self.world_size)
+        hidden_states_for_logits = select_rows(
             hidden_states, dim=0, index=sampling_positions
         )
 
         logits = self.lm_head(hidden_states_for_logits)
 
         if self.on_device_sampling_config is None:
-            return logits
+            return (logits, hidden_states) if self.num_speculative_tokens else logits
 
         if self.nki_in_graph_sampling:
             if spec_decode_metadata is not None:
@@ -2831,7 +3285,12 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
-            return rejection_sampler(spec_decode_metadata, sampled_tokens)
+            sampled_tokens = rejection_sampler(spec_decode_metadata, sampled_tokens)
+            if not self.num_speculative_tokens:
+                return sampled_tokens
+
+        if self.num_speculative_tokens:
+            return sampled_tokens, hidden_states, gathered_logits
 
         return sampled_tokens, gathered_logits
 
@@ -2932,7 +3391,9 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                         name=layer_name,
                         num_kv_heads=layer.self_attn.num_key_value_heads_per_rank,
                         head_size=layer.self_attn.head_dim,
-                        dtype=layer.self_attn.dtype,
+                        dtype=getattr(
+                            layer.self_attn, "kv_cache_dtype", layer.self_attn.dtype
+                        ),
                         sliding_window_size=None,
                         chunk_size=None,
                     )
@@ -3005,6 +3466,16 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         )
         conv_state_shape = (qkv_dim_per_rank, conv_kernel - 1)
         recurrent_state_shape = (num_value_heads_per_rank, key_dim, value_dim)
+        k = getattr(
+            getattr(vllm_config, "speculative_config", None),
+            "num_speculative_tokens",
+            0,
+        )
+        if k:
+            return (qkv_dim_per_rank, conv_kernel - 1 + k), (
+                k + 1,
+                *recurrent_state_shape,
+            )
         return (conv_state_shape, recurrent_state_shape)
 
     @classmethod
@@ -3037,77 +3508,21 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 layer_name = f"layers.{i}.self_attn"
                 if layer_name not in kv_caches:
                     raise KeyError(f"KV cache for layer {layer_name} not initialized")
-                layer.self_attn.k_cache = kv_caches[layer_name][0]
-                layer.self_attn.v_cache = kv_caches[layer_name][1]
+                attn = layer.self_attn
+                attn.k_cache, attn.v_cache = kv_caches[layer_name]
+                attn.kv_cache_dtype = attn.k_cache.dtype
+                if attn.kv_cache_dtype == torch.float8_e4m3fn and attn.k_cache.ndim == 5:
+                    for name in ("k_scale", "v_scale"):
+                        if getattr(attn, name) is None:
+                            setattr(
+                                attn,
+                                name,
+                                attn.k_cache.new_ones((1, 1), dtype=attn.dtype),
+                            )
 
     # ── Weight Loading ────────────────────────────────────────────────────
 
-    def load_weights(
-        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
-    ) -> None:
-        """Load weights from a Qwen3.5-family (Qwen3.6/3.8-27B) HF checkpoint.
-
-        The HF checkpoint uses model.language_model.* prefix for text weights.
-        Full attention q_proj is doubled (query+gate interleaved per head) and
-        must be split at load time.
-
-        DeltaNet layers use 'linear_attn' submodule (not 'self_attn').
-        """
-        tp_rank = self.rank
-        tp_size = self.world_size
-
-        checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
-        # Detect prefix from the safetensors index when there is one (a sharded checkpoint,
-        # which is what the 27B release ships).
-        import glob as _glob
-        import json as _json
-
-        _index_path = os.path.join(checkpoint_path, "model.safetensors.index.json")
-        _names: list[str] = []
-        if os.path.exists(_index_path):
-            with open(_index_path) as _f:
-                _names = list(_json.load(_f).get("weight_map", {}))
-        else:
-            # No index: an unsharded checkpoint. The previous fallback read
-            # `checkpoint._tensor_name_to_file`, which SafetensorsCheckpoint fills in LAZILY
-            # during pipelined loading and is therefore still empty here -- so the prefix
-            # silently resolved to "model" and loading died on the first mapped tensor with
-            # `KeyError: model.layers.<N>.self_attn.q_proj.weight`. Read the file headers
-            # instead; safe_open parses only the header, so this costs no tensor I/O.
-            from safetensors import safe_open as _safe_open
-
-            for _f in sorted(
-                _glob.glob(os.path.join(checkpoint_path, "*.safetensors"))
-            ):
-                try:
-                    with _safe_open(_f, framework="pt") as _h:
-                        _names.extend(_h.keys())
-                except Exception as _e:  # noqa: BLE001 - a bad shard must not mask the real error
-                    logger.warning(
-                        "could not read %s while detecting the weight prefix: %s",
-                        _f,
-                        _e,
-                    )
-        has_language_model = any("language_model" in k for k in _names)
-        if not _names:
-            # Nothing to detect from. Say so rather than defaulting silently: picking the wrong
-            # prefix fails much later, as a missing-key error on an unrelated-looking tensor.
-            logger.warning(
-                "no weight names found in %s (no index and no readable *.safetensors); "
-                "assuming the flat 'model.*' layout, which will fail on a "
-                "'model.language_model.*' checkpoint",
-                checkpoint_path,
-            )
-        if has_language_model:
-            hf_prefix = "model.language_model"
-        else:
-            hf_prefix = "model"
-        logger.info(
-            "qwen3_5 weight prefix resolved to %r from %d weight name(s)",
-            hf_prefix,
-            len(_names),
-        )
-
+    def _checkpoint_mappings(self, hf_prefix):
         mappings = {}
 
         # Embedding and final norm
@@ -3178,6 +3593,76 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 mappings[f"{prefix}.self_attn.o_proj_weight"] = (
                     f"{hf_la}.out_proj.weight"
                 )
+
+        return mappings
+
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
+    ) -> None:
+        """Load weights from a Qwen3.5-family (Qwen3.6/3.8-27B) HF checkpoint.
+
+        The HF checkpoint uses model.language_model.* prefix for text weights.
+        Full attention q_proj is doubled (query+gate interleaved per head) and
+        must be split at load time.
+
+        DeltaNet layers use 'linear_attn' submodule (not 'self_attn').
+        """
+        tp_rank = self.rank
+        tp_size = self.world_size
+
+        checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
+        # Detect prefix from the safetensors index when there is one (a sharded checkpoint,
+        # which is what the 27B release ships).
+        import glob as _glob
+        import json as _json
+
+        _index_path = os.path.join(checkpoint_path, "model.safetensors.index.json")
+        _names: list[str] = []
+        if os.path.exists(_index_path):
+            with open(_index_path) as _f:
+                _names = list(_json.load(_f).get("weight_map", {}))
+        else:
+            # No index: an unsharded checkpoint. The previous fallback read
+            # `checkpoint._tensor_name_to_file`, which SafetensorsCheckpoint fills in LAZILY
+            # during pipelined loading and is therefore still empty here -- so the prefix
+            # silently resolved to "model" and loading died on the first mapped tensor with
+            # `KeyError: model.layers.<N>.self_attn.q_proj.weight`. Read the file headers
+            # instead; safe_open parses only the header, so this costs no tensor I/O.
+            from safetensors import safe_open as _safe_open
+
+            for _f in sorted(
+                _glob.glob(os.path.join(checkpoint_path, "*.safetensors"))
+            ):
+                try:
+                    with _safe_open(_f, framework="pt") as _h:
+                        _names.extend(_h.keys())
+                except Exception as _e:  # noqa: BLE001 - a bad shard must not mask the real error
+                    logger.warning(
+                        "could not read %s while detecting the weight prefix: %s",
+                        _f,
+                        _e,
+                    )
+        has_language_model = any("language_model" in k for k in _names)
+        if not _names:
+            # Nothing to detect from. Say so rather than defaulting silently: picking the wrong
+            # prefix fails much later, as a missing-key error on an unrelated-looking tensor.
+            logger.warning(
+                "no weight names found in %s (no index and no readable *.safetensors); "
+                "assuming the flat 'model.*' layout, which will fail on a "
+                "'model.language_model.*' checkpoint",
+                checkpoint_path,
+            )
+        if has_language_model:
+            hf_prefix = "model.language_model"
+        else:
+            hf_prefix = "model"
+        logger.info(
+            "qwen3_5 weight prefix resolved to %r from %d weight name(s)",
+            hf_prefix,
+            len(_names),
+        )
+
+        mappings = self._checkpoint_mappings(hf_prefix)
 
         load_device = torch.device("cpu")
         rank_sharded = checkpoint.load_sharded_pipelined(
@@ -3332,6 +3817,9 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
 
         self.load_state_dict(rank_sharded, strict=False, assign=True)
 
+        self._materialize_runtime_state()
+
+    def _materialize_runtime_state(self):
         # Materialize any remaining meta tensors (e.g. recurrent_state,
         # conv_state) that are runtime buffers not loaded from checkpoint.
         for name, param in self.named_parameters():
@@ -3357,3 +3845,26 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 mod._buffers[parts[-1]] = torch.zeros(
                     buf.shape, dtype=buf.dtype, device="cpu"
                 )
+
+
+def _logits_row_selector(is_prefill, spec_metadata, tokens, world_size):
+    # Keep the ordinary index_select at its original trace location. Neuron
+    # includes source locations in the serialized IR used to key cached NEFFs.
+    if (
+        not is_prefill
+        and spec_metadata is not None
+        and world_size == 4
+        and tokens >= 6
+    ):
+        return _select_verify_rows
+    return torch.index_select
+
+
+def _select_verify_rows(hidden_states, dim, index):
+    # On Trn2 the gather in the six-row target NEFF reads unrelated data for
+    # rows 1..5, even with bounded int32 indices. Select from the fixed
+    # rows explicitly, including when verify padding repeats a sampling index.
+    assert dim == 0
+    rows = torch.arange(hidden_states.shape[0], dtype=torch.int32, device=index.device)
+    matches = index.to(torch.int32)[:, None] == rows[None, :]
+    return torch.where(matches[:, :, None], hidden_states[None, :, :], 0.0).sum(dim=1)

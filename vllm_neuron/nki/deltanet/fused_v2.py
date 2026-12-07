@@ -432,6 +432,8 @@ def _run_v1math(
     group,
     num_chunks,
     dim,
+    snap_chunk_idx,
+    snap_out,
 ):
     Lmask = nl.ndarray((P_MAX, P_MAX), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=Lmask, src=lower_mask)
@@ -444,6 +446,16 @@ def _run_v1math(
     zero_11 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(dst=zero_11, value=0.0)
 
+    snap_states = []
+    if snap_chunk_idx is not None:
+        idx = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=idx, src=snap_chunk_idx)
+        snap_c = nl.ndarray((P_MAX, 1), dtype=nl.int32, buffer=nl.sbuf)
+        _broadcast_scalar(idx, snap_c)
+        for j in nl.static_range(kh_count * group):
+            tile = nl.ndarray((P_MAX, dim), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.memset(dst=tile, value=0)
+            snap_states.append(tile)
     states = []
     for jv in nl.static_range(kh_count * group):
         state = nl.ndarray((P_MAX, dim), dtype=nl.float32, buffer=nl.sbuf)
@@ -451,6 +463,9 @@ def _run_v1math(
         states.append(state)
 
     for i_chunk in nl.sequential_range(num_chunks):
+        if snap_chunk_idx is not None:
+            pred = nl.ndarray((P_MAX, 1), dtype=nl.uint8, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=pred, data=snap_c, op0=nl.equal, operand0=i_chunk)
         chunk_start = i_chunk * CHUNK
         for jk in nl.static_range(kh_count):
             kh = kh0 + jk
@@ -485,8 +500,16 @@ def _run_v1math(
                     ones_1xC,
                     zero_11,
                 )
+                if snap_chunk_idx is not None:
+                    nisa.tensor_copy_predicated(
+                        dst=snap_states[jv],
+                        src=states[jv],
+                        predicate=pred.broadcast(1, dim),
+                    )
 
     for jv in nl.static_range(kh_count * group):
+        if snap_chunk_idx is not None:
+            nisa.dma_copy(dst=snap_out[vh0 + jv, 0:P_MAX, 0:dim], src=snap_states[jv])
         nisa.dma_copy(dst=final_state_out[vh0 + jv, 0:P_MAX, 0:dim], src=states[jv])
 
 
@@ -502,11 +525,12 @@ class _Evac:
     is the largest share of the Vector Engine time in this kernel.
     """
 
-    def __init__(self):
+    def __init__(self, vector_period=2):
         self.count = 0
+        self.vector_period = vector_period
 
     def __call__(self, dst, src):
-        if _SCALAR_ENGINE is not None and self.count % 2 == 1:
+        if _SCALAR_ENGINE is not None and self.count % self.vector_period != 0:
             nisa.tensor_copy(dst=dst, src=src, engine=_SCALAR_ENGINE)
         else:
             nisa.tensor_copy(dst=dst, src=src, engine=nisa.vector_engine)
@@ -985,8 +1009,12 @@ def _run_fused(
     gemm_dtype,
     inverse_dtype,
     lookahead,
+    snap_chunk_idx,
+    snap_out,
 ):
-    evac = _Evac()
+    # Snapshot copies also occupy the Vector Engine. Move more of the
+    # independent PSUM copies to the Scalar Engine in this graph.
+    evac = _Evac(3 if snap_chunk_idx is not None else 2)
     consts = {}
     Imat = nl.ndarray((P_MAX, P_MAX), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=Imat, src=identity)
@@ -1013,6 +1041,16 @@ def _run_fused(
         tables.append(_gate_tables(g_in, beta_in, vh0 + jv, num_chunks, consts, evac))
 
     width = group * dim
+    snap_states = []
+    if snap_chunk_idx is not None:
+        idx = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=idx, src=snap_chunk_idx)
+        snap_c = nl.ndarray((P_MAX, 1), dtype=nl.int32, buffer=nl.sbuf)
+        _broadcast_scalar(idx, snap_c)
+        for j in nl.static_range(kh_count):
+            tile = nl.ndarray((P_MAX, width), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.memset(dst=tile, value=0)
+            snap_states.append(tile)
     states = []
     states_op = []
     for jk in nl.static_range(kh_count):
@@ -1066,6 +1104,15 @@ def _run_fused(
         )
         states = sb[0]
         states_op = sb[1]
+        if snap_chunk_idx is not None:
+            pred = nl.ndarray((P_MAX, 1), dtype=nl.uint8, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=pred, data=snap_c, op0=nl.equal, operand0=i_chunk)
+            for jk in nl.static_range(kh_count):
+                nisa.tensor_copy_predicated(
+                    dst=snap_states[jk],
+                    src=states[jk],
+                    predicate=pred.broadcast(1, width),
+                )
         if not lookahead and has_next:
             pa_next = _fused_phase_a(
                 *pa_args,
@@ -1080,6 +1127,11 @@ def _run_fused(
 
     for jk in nl.static_range(kh_count):
         for r in nl.static_range(group):
+            if snap_chunk_idx is not None:
+                nisa.dma_copy(
+                    dst=snap_out[vh0 + jk * group + r, 0:P_MAX, 0:dim],
+                    src=snap_states[jk][:, r * dim : (r + 1) * dim],
+                )
             nisa.dma_copy(
                 dst=final_state_out[vh0 + jk * group + r, 0:P_MAX, 0:dim],
                 src=states[jk][0:P_MAX, r * dim : (r + 1) * dim],
@@ -1116,6 +1168,83 @@ def deltanet_prefill_v2(
     Returns (output, final_state), both float32, with shapes (num_vh, S, 128)
     and (num_vh, 128, 128).
     """
+    return _prefill(
+        query,
+        key,
+        value,
+        g_in,
+        beta_in,
+        initial_state,
+        lower_mask,
+        identity,
+        upper_diag_mask,
+        level_masks,
+        formulation,
+        gemm_dtype,
+        inverse_dtype,
+        lookahead,
+        None,
+    )
+
+
+@nki.jit
+def deltanet_prefill_v2_with_snap(
+    query: nl.ndarray,  # (num_kh, S, 128) bfloat16 or float32, raw (not normalized)
+    key: nl.ndarray,  # (num_kh, S, 128) bfloat16 or float32, raw (not normalized)
+    value: nl.ndarray,  # (num_vh, S, 128) bfloat16 or float32
+    g_in: nl.ndarray,  # (num_vh, S, 1) float32, log decay, g <= 0
+    beta_in: nl.ndarray,  # (num_vh, S, 1) float32
+    initial_state: nl.ndarray,  # (num_vh, 128, 128) float32
+    snap_chunk_idx: nl.ndarray,
+    lower_mask: nl.ndarray,  # (128, 128) float32, strict lower triangle
+    identity: nl.ndarray,  # (128, 128) float32
+    upper_diag_mask: nl.ndarray,  # (128, 128) float32, upper triangle with diagonal
+    level_masks: nl.ndarray,  # (7 * 128, 128) float32, Schur block-merge masks
+    formulation="v1math",
+    gemm_dtype="fp32",
+    inverse_dtype="fp32",
+    lookahead=0,
+    revision=2,
+) -> tuple[nl.ndarray, nl.ndarray, nl.ndarray]:
+    """Return output, final state, and the fp32 state at the end of snap_chunk_idx."""
+    assert snap_chunk_idx.shape == (1, 1), "Expected a single snapshot chunk index"
+    assert snap_chunk_idx.dtype == nl.int32, "Snapshot chunk index must be int32"
+    return _prefill(
+        query,
+        key,
+        value,
+        g_in,
+        beta_in,
+        initial_state,
+        lower_mask,
+        identity,
+        upper_diag_mask,
+        level_masks,
+        formulation,
+        gemm_dtype,
+        inverse_dtype,
+        lookahead,
+        snap_chunk_idx,
+    )
+
+
+def _prefill(
+    query,
+    key,
+    value,
+    g_in,
+    beta_in,
+    initial_state,
+    lower_mask,
+    identity,
+    upper_diag_mask,
+    level_masks,
+    formulation,
+    gemm_dtype,
+    inverse_dtype,
+    lookahead,
+    snap_chunk_idx,
+):
     num_kh = query.shape[0]
     seq_len = query.shape[1]
     dim = query.shape[2]
@@ -1143,6 +1272,12 @@ def deltanet_prefill_v2(
         (num_vh, P_MAX, dim), dtype=nl.float32, buffer=nl.shared_hbm
     )
 
+    snap_out = None
+    if snap_chunk_idx is not None:
+        snap_out = nl.ndarray(
+            (num_vh, P_MAX, dim), dtype=nl.float32, buffer=nl.shared_hbm
+        )
+
     if formulation == "v1math":
         _run_v1math(
             query,
@@ -1162,6 +1297,8 @@ def deltanet_prefill_v2(
             group,
             num_chunks,
             dim,
+            snap_chunk_idx,
+            snap_out,
         )
     else:
         assert num_chunks <= P_MAX, "DeltaNet v2 fused needs S <= 128 * 128"
@@ -1187,5 +1324,9 @@ def deltanet_prefill_v2(
             gemm_dtype,
             inverse_dtype,
             lookahead,
+            snap_chunk_idx,
+            snap_out,
         )
+    if snap_chunk_idx is not None:
+        return output, final_state_out, snap_out
     return output, final_state_out

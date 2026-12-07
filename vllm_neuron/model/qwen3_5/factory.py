@@ -44,7 +44,14 @@ class Qwen3_5ForCausalLM(nn.Module):
         cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
     ) -> nn.Module:
         cls._validate_config(hf_config, neuron_config)
-        from .model_bf16 import Qwen3_5ForCausalLM as Model
+        quant_cfg = getattr(hf_config, "quantization_config", None) or {}
+        if (
+            quant_cfg.get("quant_method") == "fp8"
+            or getattr(neuron_config, "quantization", None) == "fp8"
+        ):
+            from .model_fp8 import Qwen3_5ForCausalLMFp8 as Model
+        else:
+            from .model_bf16 import Qwen3_5ForCausalLM as Model
 
         return Model.from_configs(hf_config, neuron_config)
 
@@ -53,10 +60,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
     ) -> None:
         quantization = neuron_config.quantization if neuron_config else None
-        if quantization not in (None, "bf16"):
+        if quantization not in (None, "bf16", "fp8"):
             raise ValueError(
                 f"quantization={quantization!r} is not supported for Qwen3.5 "
-                "(DeltaNet layers require bf16). Only bf16 is implemented."
+                "(supported: bf16, fp8)."
             )
 
 

@@ -87,6 +87,11 @@ def state_pool_rows(buckets: list[int] | None) -> int:
         return num_rows
     return num_rows + 1
 
+def speculative_padding_rows(buckets: list[int] | None) -> int:
+    """Maximum padding in a decode bucket, reserved outside the request pool."""
+    sizes = sorted(buckets or [1])
+    return max(size - prev - 1 for prev, size in zip([0, *sizes], sizes))
+
 
 def count_linear_attention_layers(model_config) -> int:
     """Count the layers that keep a recurrent state instead of a KV cache.

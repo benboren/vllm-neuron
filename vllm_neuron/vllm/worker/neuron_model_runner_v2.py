@@ -678,6 +678,7 @@ class NeuronModelRunnerV2:
             )
             if not has_fp8 and self.vllm_config.model_config.quantization in (
                 "modelopt",
+                "fp8",
             ):
                 has_fp8 = True
             if not has_fp8:
@@ -830,15 +831,15 @@ class NeuronModelRunnerV2:
         else:
             decode_buckets = get_default_num_seqs_buckets(self.max_num_reqs)
 
-        # Non-packed FP8 KV splits the two paths on purpose, matching V1:
-        # an explicit request raises (unsatisfiable, and the fix is one line),
-        # while a defaulted one falls back to full prefill -- auto-enabling
-        # segmented prefill into a hard warmup failure is our bug, not the
-        # user's. That auto-routing was the #1904 regression.
+        from vllm_neuron.functional.attention.attention_segmented_cte import (
+            unsupported_non_packed_fp8_kv,
+        )
+
         cache_dtype = getattr(self.vllm_config.cache_config, "cache_dtype", None)
-        kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
-        non_packed_fp8_kv = kv_is_fp8 and not neuron_cfg_dict.get(
-            "fp8_packed_kv", False
+        non_packed_fp8_kv = unsupported_non_packed_fp8_kv(
+            getattr(self.vllm_config, "model_config", None),
+            cache_dtype,
+            neuron_cfg_dict.get("fp8_packed_kv", False),
         )
 
         if user_set_segment_buckets:
@@ -1242,6 +1243,13 @@ class NeuronModelRunnerV2:
         graph type is ``None``, so the caller leaves the base arguments
         untouched.
         """
+        if graph_type == "prefill":
+            level = envs.VLLM_NEURON_PREFILL_OPT_LEVEL
+            if level is None:
+                return None
+            from vllm_neuron.utils.compiler_args_ctx import with_optimization_level
+
+            return with_optimization_level(self.compile_options["compiler_args"], level)
         if not getattr(self, "_per_graph_compiler_args", False) or graph_type is None:
             return None
         base = list((self.compile_options or {}).get("compiler_args") or [])
@@ -1249,6 +1257,9 @@ class NeuronModelRunnerV2:
 
     def _run_forward_adapter(self, model_input):
         """Invoke the serving adapter with one fixed-shape model input."""
+        if model_input.is_prefill:
+            with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+                return self._forward_adapter(**self._build_forward_adapter_kwargs(model_input))
         return self._forward_adapter(**self._build_forward_adapter_kwargs(model_input))
 
     def _build_forward_adapter_kwargs(
@@ -1987,7 +1998,8 @@ class NeuronModelRunnerV2:
             kv_segment_size,
             device=device,
         )
-        self._capture_model_input(model_input)
+        with scoped_compiler_args(self.resolve_graph_compiler_args("prefill")):
+            self._capture_model_input(model_input)
         logger.debug(
             "Graph capture for prefill completed: bucket_size=%s, kv_segment_size=%s",
             bucket_size,
